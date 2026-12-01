@@ -1,0 +1,10 @@
+{
+  "name": "syncwave-root",
+  "private": true,
+  "scripts": {
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build:client": "npm --prefix client run build",
+    "start:server": "npm --prefix server run start"
+  }
+}
