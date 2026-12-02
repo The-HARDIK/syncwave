@@ -32,7 +32,48 @@ export const PIPED_INSTANCES = [
   'https://pipedapi.leptons.xyz',
 ];
 
-function getCandidateInstances() {
+export const INVIDIOUS_INSTANCES = [
+  'https://yt.chocolatemoo53.com',
+  'https://inv.nadeko.net',
+  'https://invidious.nerdvpn.de',
+  'https://invidious.tiekoetter.com',
+];
+
+const BROWSER_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+let dynamicInvidiousCache = {
+  urls: [],
+  expiresAt: 0,
+};
+
+async function getDynamicInvidiousInstances() {
+  const now = Date.now();
+  if (dynamicInvidiousCache.urls.length > 0 && now < dynamicInvidiousCache.expiresAt) {
+    return dynamicInvidiousCache.urls;
+  }
+  try {
+    const r = await fetch('https://api.invidious.io/instances.json?sort_by=health', {
+      headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!r.ok) return [];
+    const list = await r.json();
+    const urls = (Array.isArray(list) ? list : [])
+      .filter((entry) => entry?.[1]?.type === 'https' && typeof entry?.[1]?.uri === 'string')
+      .map((entry) => entry[1].uri.trim().replace(/\/$/, ''))
+      .filter(Boolean);
+    dynamicInvidiousCache = {
+      urls,
+      expiresAt: now + 30 * 60 * 1000,
+    };
+    return urls;
+  } catch {
+    return [];
+  }
+}
+
+function getCandidatePipedInstances() {
   const configured = Array.isArray(config.pipedInstances) ? config.pipedInstances : [];
   return Array.from(
     new Set(
@@ -43,9 +84,37 @@ function getCandidateInstances() {
   );
 }
 
+function getCandidateProviders(extraInvidious = []) {
+  const piped = getCandidatePipedInstances().map((url) => ({ kind: 'piped', url }));
+  const invidiousUrls = Array.from(new Set([...INVIDIOUS_INSTANCES, ...extraInvidious]));
+  const invidious = invidiousUrls.map((url) => ({ kind: 'invidious', url }));
+  // Try configured custom Piped instances first; if none configured or public Piped fails, seamlessly try Invidious
+  return [...piped, ...invidious];
+}
+
+function pickBestAudioFormat(items, typeField) {
+  const valid = items.filter((s) => s && typeof s.url === 'string' && s.url);
+  const preferred = valid
+    .filter(
+      (s) =>
+        typeof s[typeField] === 'string' &&
+        (s[typeField].includes('audio/mp4') || s[typeField].includes('audio/webm')),
+    )
+    .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+
+  return (
+    preferred[0] ||
+    valid
+      .filter((s) => typeof s[typeField] === 'string' && s[typeField].startsWith('audio/'))
+      .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))[0] ||
+    valid[0] ||
+    null
+  );
+}
+
 /**
- * Resolves the best direct audio-only stream URL for a YouTube videoId via Piped API,
- * automatically falling back across public Piped instances if one is rate-limited or down.
+ * Resolves the best direct audio-only stream URL for a YouTube videoId via Piped API first,
+ * automatically falling back across public Piped instances and Invidious proxy nodes if rate-limited or down.
  */
 export async function getAudioStream(videoId, { skipInstances = new Set() } = {}) {
   const cleanId = String(videoId || '').trim();
@@ -53,62 +122,100 @@ export async function getAudioStream(videoId, { skipInstances = new Set() } = {}
     throw new Error('videoId is required to resolve audio stream');
   }
 
-  const instances = getCandidateInstances().filter((inst) => !skipInstances.has(inst));
+  let providers = getCandidateProviders().filter((p) => !skipInstances.has(p.url));
+  let triedDynamicRefresh = false;
   let lastReason = 'No instances available';
 
-  for (const instance of instances) {
+  for (let idx = 0; idx < providers.length; idx++) {
+    const { kind, url: instance } = providers[idx];
     try {
-      const response = await fetch(`${instance}/streams/${encodeURIComponent(cleanId)}`, {
-        headers: {
-          Accept: 'application/json',
-          'User-Agent': 'SyncWave/1.0',
-        },
-        signal: AbortSignal.timeout(7000),
-      });
-      if (!response.ok) {
-        lastReason = `${instance} returned HTTP ${response.status}`;
-        console.warn(`[Piped] ${lastReason}, trying next instance...`);
-        continue;
+      if (kind === 'piped') {
+        const response = await fetch(`${instance}/streams/${encodeURIComponent(cleanId)}`, {
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': BROWSER_USER_AGENT,
+          },
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!response.ok) {
+          lastReason = `${instance} returned HTTP ${response.status}`;
+          console.warn(`[Piped] ${lastReason}, trying next instance...`);
+        } else {
+          const data = await response.json();
+          const bestAudio = pickBestAudioFormat(
+            Array.isArray(data?.audioStreams) ? data.audioStreams : [],
+            'mimeType',
+          );
+          if (bestAudio?.url) {
+            return {
+              url: bestAudio.url,
+              mimeType: bestAudio.mimeType || 'audio/*',
+              bitrate: Number(bestAudio.bitrate || 0),
+              duration: Number(data?.duration || 0),
+              instance,
+              provider: 'piped',
+            };
+          }
+          lastReason = `${instance} returned no playable audioStreams`;
+          console.warn(`[Piped] ${lastReason}, trying next instance...`);
+        }
+      } else {
+        const response = await fetch(
+          `${instance}/api/v1/videos/${encodeURIComponent(cleanId)}?local=true`,
+          {
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': BROWSER_USER_AGENT,
+            },
+            signal: AbortSignal.timeout(6000),
+          },
+        );
+        if (!response.ok) {
+          lastReason = `${instance} returned HTTP ${response.status}`;
+          console.warn(`[Invidious] ${lastReason}, trying next instance...`);
+        } else {
+          const data = await response.json();
+          const bestAudio = pickBestAudioFormat(
+            Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [],
+            'type',
+          );
+          if (bestAudio?.url) {
+            const resolvedUrl = bestAudio.url.startsWith('/')
+              ? `${instance}${bestAudio.url}`
+              : bestAudio.url;
+            return {
+              url: resolvedUrl,
+              mimeType: bestAudio.type || 'audio/mp4',
+              bitrate: Number(bestAudio.bitrate || 0),
+              duration: Number(data?.lengthSeconds || 0),
+              instance,
+              provider: 'invidious',
+            };
+          }
+          lastReason = `${instance} returned no adaptive audio formats`;
+          console.warn(`[Invidious] ${lastReason}, trying next instance...`);
+        }
       }
-
-      const data = await response.json();
-      const audioStreams = Array.isArray(data?.audioStreams) ? data.audioStreams : [];
-      const validStreams = audioStreams.filter((s) => s && typeof s.url === 'string' && s.url);
-
-      const preferred = validStreams
-        .filter(
-          (s) =>
-            typeof s.mimeType === 'string' &&
-            (s.mimeType.includes('audio/mp4') || s.mimeType.includes('audio/webm')),
-        )
-        .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
-
-      const bestAudio =
-        preferred[0] ||
-        validStreams
-          .filter((s) => typeof s.mimeType === 'string' && s.mimeType.startsWith('audio/'))
-          .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))[0] ||
-        validStreams[0];
-
-      if (bestAudio?.url) {
-        return {
-          url: bestAudio.url,
-          mimeType: bestAudio.mimeType || 'audio/*',
-          bitrate: Number(bestAudio.bitrate || 0),
-          duration: Number(data?.duration || 0),
-          instance,
-        };
-      }
-
-      lastReason = `${instance} returned no playable audioStreams`;
-      console.warn(`[Piped] ${lastReason}, trying next instance...`);
     } catch (err) {
       lastReason = `${instance} failed (${err?.message || err})`;
-      console.warn(`[Piped] ${lastReason}, trying next...`);
+      console.warn(`[StreamResolver] ${lastReason}, trying next...`);
+    }
+
+    // If static providers all failed, refresh dynamic Invidious registry once
+    if (idx === providers.length - 1 && !triedDynamicRefresh) {
+      triedDynamicRefresh = true;
+      const extra = await getDynamicInvidiousInstances();
+      const existing = new Set(providers.map((p) => p.url));
+      const newOnes = extra
+        .filter((u) => !existing.has(u) && !skipInstances.has(u))
+        .map((url) => ({ kind: 'invidious', url }));
+      if (newOnes.length > 0) {
+        providers = providers.concat(newOnes);
+      }
     }
   }
 
-  throw new Error(`All Piped instances are currently unavailable or rate-limited (${lastReason}).`);
+  throw new Error(`All Piped/Invidious instances failed (${lastReason}).`);
 }
 
 function resolveFfmpegBinary() {
@@ -444,16 +551,21 @@ export class AudioPipeline {
       } catch (err) {
         lastErr = err;
         triedInstances.add(resolved.instance);
+        this.currentStreamUrl = null;
+        this.currentInstance = null;
         console.warn(
-          `[AudioPipeline] FFmpeg failed opening stream from ${resolved.instance} (${err.message}); trying next Piped instance...`,
+          `[AudioPipeline] FFmpeg failed opening stream from ${resolved.instance} (${err.message}); trying next instance...`,
         );
-        if (triedInstances.size >= getCandidateInstances().length) {
+        if (triedInstances.size >= getCandidateProviders().length + 4) {
           break;
         }
       }
     }
 
-    throw lastErr || new Error(`Unable to stream ${videoId} from Piped`);
+    this.trackPlaying = false;
+    this.currentStreamUrl = null;
+    this.currentInstance = null;
+    throw lastErr || new Error(`Unable to stream ${videoId}`);
   }
 
   async spawnStreamFfmpeg(streamUrl, seekSec, generation, { waitForFirstFrame = true } = {}) {
@@ -471,6 +583,8 @@ export class AudioPipeline {
       '-hide_banner',
       '-loglevel',
       'warning',
+      '-user_agent',
+      BROWSER_USER_AGENT,
       '-reconnect',
       '1',
       '-reconnect_streamed',
@@ -700,6 +814,10 @@ export class AudioPipeline {
 
   async play() {
     if (!this.currentVideoId) return false;
+    if (!this.currentStreamUrl) {
+      await this.loadAndPlay(this.currentVideoId, this.trackDurationSec);
+      return true;
+    }
     this.trackPlaying = true;
     if (this.ffmpegProc) {
       this.stdoutPaused = false;

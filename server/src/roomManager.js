@@ -21,6 +21,7 @@ export class RoomManager {
     this.listeners = new Map();
     this.transitionLock = Promise.resolve();
     this.playbackProgress = { currentTime: 0, duration: 0 };
+    this.playbackError = null;
     this.startedAt = 0;
     this.syncConfig = {
       preset: 'balanced',
@@ -81,6 +82,7 @@ export class RoomManager {
       listeners: this.getPublicListeners(),
       syncConfig: this.syncConfig,
       audioCaptureMode: this.audioPipeline?.getStatus()?.captureMode || 'piped-ffmpeg',
+      playbackError: this.playbackError,
       startedAt: this.startedAt,
       updatedAt: Date.now(),
       playback: this.playbackProgress,
@@ -322,8 +324,36 @@ export class RoomManager {
   async play() {
     return this.enqueueExclusive(async () => {
       if (this.currentTrack && this.status !== 'playing') {
-        console.log(`[RoomManager] PLAY -> resuming "${this.currentTrack.title}"`);
-        await this.audioPipeline?.play();
+        console.log(`[RoomManager] PLAY -> starting/resuming "${this.currentTrack.title}"`);
+        this.playbackError = null;
+        const needsResolve =
+          !this.audioPipeline?.currentStreamUrl ||
+          this.audioPipeline?.currentVideoId !== this.currentTrack.videoId;
+
+        if (needsResolve) {
+          this.status = 'loading';
+          this.broadcastState();
+          try {
+            const result = await this.audioPipeline.loadAndPlay(
+              this.currentTrack.videoId,
+              this.currentTrack.durationSec || 0,
+            );
+            if (result?.aborted) return;
+            if (result?.duration && result.duration > 0) {
+              this.currentTrack.durationSec = Math.round(result.duration);
+              this.playbackProgress.duration = result.duration;
+            }
+          } catch (err) {
+            console.error(`[RoomManager] PLAY failed for ${this.currentTrack.videoId}:`, err);
+            this.playbackError = err?.message || 'Unable to resolve audio stream';
+            this.status = 'paused';
+            this.broadcastState();
+            return;
+          }
+        } else {
+          await this.audioPipeline.play();
+        }
+
         this.status = 'playing';
         this.startedAt = Date.now() - (this.playbackProgress.currentTime || 0) * 1000;
         this.broadcastState();
@@ -422,6 +452,7 @@ export class RoomManager {
     if (!nextTrack) {
       this.currentTrack = null;
       this.status = 'idle';
+      this.playbackError = null;
       this.startedAt = 0;
       this.playbackProgress = { currentTime: 0, duration: 0 };
       this.broadcastState();
@@ -431,6 +462,7 @@ export class RoomManager {
 
     this.currentTrack = nextTrack;
     this.status = 'loading';
+    this.playbackError = null;
     this.startedAt = 0;
     this.playbackProgress = { currentTime: 0, duration: nextTrack.durationSec || 0 };
     this.recordHistory(nextTrack);
@@ -443,6 +475,7 @@ export class RoomManager {
       );
       if (!result?.aborted && this.currentTrack?.queueItemId === nextTrack.queueItemId) {
         this.status = 'playing';
+        this.playbackError = null;
         this.startedAt = Date.now();
         if (result.duration && result.duration > 0) {
           this.currentTrack.durationSec = Math.round(result.duration);
@@ -453,6 +486,7 @@ export class RoomManager {
     } catch (err) {
       console.error(`[RoomManager] Failed to load track ${nextTrack.videoId}:`, err);
       if (this.currentTrack?.queueItemId === nextTrack.queueItemId) {
+        this.playbackError = err?.message || 'Unable to resolve audio stream';
         this.status = 'paused';
         this.broadcastState();
       }

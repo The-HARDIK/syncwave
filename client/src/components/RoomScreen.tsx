@@ -10,6 +10,7 @@ import {
   Check,
   Volume2,
   WifiOff,
+  AlertCircle,
   Info,
   X,
   History,
@@ -112,6 +113,13 @@ export function RoomScreen({
   const [copiedPin, setCopiedPin] = useState(false);
   const [recentlyAddedIds, setRecentlyAddedIds] = useState<Set<string>>(new Set());
   const [showHostTip, setShowHostTip] = useState(false);
+  const [dismissedPlaybackError, setDismissedPlaybackError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!roomState.playbackError) {
+      setDismissedPlaybackError(null);
+    }
+  }, [roomState.playbackError]);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -339,6 +347,32 @@ export function RoomScreen({
           <div className="flex items-center gap-2.5 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-amber-200">
             <WifiOff className="h-4 w-4 shrink-0" />
             <span>Reconnecting to SyncWave server...</span>
+          </div>
+        )}
+
+        {roomState.playbackError && roomState.playbackError !== dismissedPlaybackError && (
+          <div className="flex items-center justify-between gap-3 rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
+            <div className="flex min-w-0 items-center gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
+              <span>{roomState.playbackError}</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={onPlay}
+                className="rounded-xl bg-rose-400 px-3 py-1.5 font-semibold text-zinc-950 transition hover:bg-rose-300"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedPlaybackError(roomState.playbackError ?? null)}
+                aria-label="Dismiss playback error"
+                className="rounded-lg p-1 text-rose-300 transition hover:bg-rose-500/20 hover:text-rose-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         )}
 

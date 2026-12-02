@@ -15,20 +15,20 @@ function ytTrack(videoId, title, artist, durationSec = 0) {
 }
 
 const HINDI_TRACKS = [
-  ytTrack('Bny_XVCn8Ks', 'Kesariya', 'Arijit Singh & Pritam', 268),
-  ytTrack('ElZfdgyqnRU', 'Apna Bana Le', 'Arijit Singh & Sachin-Jigar', 261),
-  ytTrack('VwPtruuVtCY', 'Chaleya', 'Arijit Singh, Shilpa Rao & Anirudh', 200),
+  ytTrack('W1S9AbHpWFY', 'Kesariya', 'Arijit Singh & Pritam', 266),
+  ytTrack('ElZfdU54Cp8', 'Apna Bana Le', 'Arijit Singh & Sachin-Jigar', 205),
+  ytTrack('Bi7sSC046dk', 'Chaleya', 'Arijit Singh, Shilpa Rao & Anirudh', 188),
   ytTrack('zDknxGb00I4', 'Satranga (Animal)', 'Arijit Singh & Shreyas Puranik', 271),
   ytTrack('k3g_WjLCsXM', 'Sajni (Laapataa Ladies)', 'Arijit Singh & Ram Sampath', 170),
-  ytTrack('Umqb9Kengmk', 'Tum Hi Ho', 'Arijit Singh & Mithoon', 262),
+  ytTrack('Umqb9KENgmk', 'Tum Hi Ho', 'Arijit Singh & Mithoon', 268),
 ];
 
 const ENGLISH_TRACKS = [
   ytTrack('kPa7bsKwL-c', 'Die With A Smile', 'Lady Gaga & Bruno Mars', 252),
   ytTrack('4NRXx6U8ABQ', 'Blinding Lights', 'The Weeknd', 202),
   ytTrack('nyuo9-OjNNg', 'I Wanna Be Yours', 'Arctic Monkeys', 184),
-  ytTrack('mRD0-C5tjiU', 'Heat Waves', 'Glass Animals', 239),
-  ytTrack('TEdELFYzskg', 'Levitating', 'Dua Lipa', 204),
+  ytTrack('mRD0-GxqHVo', 'Heat Waves', 'Glass Animals', 236),
+  ytTrack('TUVcZfQe-Kw', 'Levitating', 'Dua Lipa', 231),
   ytTrack('yKNxeF4KMsY', 'Yellow', 'Coldplay', 272),
   ytTrack('DyDfgMOUjCI', 'bad guy', 'Billie Eilish', 206),
   ytTrack('8ex38L8xtNI', 'House Of Balloons / Glass Table Girls', 'The Weeknd', 412),
@@ -40,8 +40,8 @@ const PUNJABI_TRACKS = [
   ytTrack('4tywp83zkmk', 'Cheques', 'Shubh', 184),
   ytTrack('mZQH8CPQ-wo', 'With You', 'AP Dhillon', 155),
   ytTrack('mH_LFkWxpI0', 'Lover', 'Diljit Dosanjh', 191),
-  ytTrack('yQiUodvbyW0', 'Born to Shine', 'Diljit Dosanjh', 213),
-  ytTrack('R50fL-huicM', 'Excuses', 'AP Dhillon & Gurinder Gill', 177),
+  ytTrack('dCmp56tSSmA', 'Born to Shine', 'Diljit Dosanjh', 218),
+  ytTrack('vX2cDW8LUWk', 'Excuses', 'AP Dhillon & Gurinder Gill', 177),
   ytTrack('VNs_cCtdbPc', 'Brown Munde', 'AP Dhillon, Gurinder Gill & Shinda Kahlon', 254),
 ];
 
@@ -51,7 +51,7 @@ const HARYANVI_TRACKS = [
   ytTrack('CZt-rVn2BJs', '52 Gaj Ka Daman', 'Renuka Panwar & Pranjal Dahiya', 195),
   ytTrack('ztNkwPMCfqc', 'Filter Shot', 'Gulzaar Chhaniwala', 192),
   ytTrack('tKLcFy1HDUA', 'Gypsy (Balam Thanedar)', 'GD Kaur & Pranjal Dahiya', 172),
-  ytTrack('O9N5_UsWcIU', 'Teri Aakhya Ka Yo Kajal', 'DC Madana & Sapna Choudhary', 240),
+  ytTrack('GftlBD-Apu8', 'Teri Aakhya Ka Yo Kajal', 'DC Madana & Sapna Choudhary', 270),
 ];
 
 const SOFT_TRACKS = [

@@ -76,6 +76,7 @@ export interface RoomState {
   startedAt?: number;
   updatedAt: number;
   playback?: PlaybackProgress;
+  playbackError?: string | null;
 }
 
 export interface JoinRoomResponse {
