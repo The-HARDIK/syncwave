@@ -146,6 +146,27 @@ export function NowPlayingCard({
     onSeek(target);
   };
 
+  useEffect(() => {
+    if (!isScrubbing) return;
+    const onGlobalRelease = () => {
+      if (!isScrubbingRef.current) return;
+      isScrubbingRef.current = false;
+      setIsScrubbing(false);
+      if (!canSeek) return;
+      const target = Math.max(0, Math.min(scrubMsRef.current, durationMs));
+      setLivePositionMs(target);
+      onSeek(target);
+    };
+    window.addEventListener('pointerup', onGlobalRelease);
+    window.addEventListener('touchend', onGlobalRelease);
+    window.addEventListener('mouseup', onGlobalRelease);
+    return () => {
+      window.removeEventListener('pointerup', onGlobalRelease);
+      window.removeEventListener('touchend', onGlobalRelease);
+      window.removeEventListener('mouseup', onGlobalRelease);
+    };
+  }, [canSeek, durationMs, isScrubbing, onSeek]);
+
   const handleResync = () => {
     setResyncing(true);
     onResyncAudio();
@@ -373,17 +394,28 @@ export function NowPlayingCard({
                       setScrubMs(clampedMs);
                       setIsScrubbing(true);
                     }}
+                    onTouchStart={() => {
+                      isScrubbingRef.current = true;
+                      scrubMsRef.current = clampedMs;
+                      setScrubMs(clampedMs);
+                      setIsScrubbing(true);
+                    }}
                     onChange={(e) => {
                       const val = Number(e.target.value);
                       scrubMsRef.current = val;
                       setScrubMs(val);
+                      if (!isScrubbingRef.current && canSeek) {
+                        setLivePositionMs(val);
+                        onSeek(val);
+                      }
                     }}
                     onPointerUp={commitSeek}
                     onTouchEnd={commitSeek}
                     onMouseUp={commitSeek}
                     onPointerCancel={() => {
-                      isScrubbingRef.current = false;
-                      setIsScrubbing(false);
+                      if (isScrubbingRef.current) {
+                        commitSeek();
+                      }
                     }}
                     onKeyUp={(e) => {
                       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
@@ -391,7 +423,7 @@ export function NowPlayingCard({
                         commitSeek();
                       }
                     }}
-                    className="absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0"
+                    className="absolute inset-0 z-10 h-full w-full cursor-pointer touch-none opacity-0"
                   />
                 </>
               )}

@@ -103,6 +103,17 @@ export class RoomInstance {
       onTrackDuration: (videoId, durationSec, gen) =>
         this.handleTrackDuration(videoId, durationSec, gen),
       onRelayNeeded: (payload) => this.requestClientRelay(payload),
+      onRelayComplete: (relayId) => {
+        if (this.activeRelayRequest?.relayId === relayId) {
+          this.activeRelayRequest = null;
+        }
+      },
+      onRelayDisposed: (relayId) => {
+        this.onUnregisterRelay?.(relayId);
+        if (this.activeRelayRequest?.relayId === relayId) {
+          this.activeRelayRequest = null;
+        }
+      },
       onRelayStatusChange: (status) => {
         this.relayStatus = status;
         this.bumpVersion();
@@ -692,7 +703,6 @@ export class RoomInstance {
               this.currentTrack.durationSec || 0,
               { seekSec, autoplay: true },
             );
-            this._clearRelayRef();
             if (result?.aborted) return;
             if (result?.duration > 0) {
               this.durationMs = Math.round(result.duration * 1000);
@@ -700,7 +710,7 @@ export class RoomInstance {
             }
             this.playbackGeneration = result.generation || this.playbackGeneration + 1;
           } catch (err) {
-            this._clearRelayRef();
+            this.cancelClientRelay();
             this.playbackError = err?.message || 'Unable to resolve audio stream';
             this.playbackState = 'paused';
             this.bumpVersion({ actionId, clientId });
@@ -848,13 +858,6 @@ export class RoomInstance {
     });
   }
 
-  _clearRelayRef() {
-    if (this.activeRelayRequest) {
-      this.onUnregisterRelay?.(this.activeRelayRequest.relayId);
-      this.activeRelayRequest = null;
-    }
-  }
-
   async _advanceToNextLocked({
     pushCurrentToPrevious = true,
     useOrderedFirst = false,
@@ -909,7 +912,6 @@ export class RoomInstance {
         nextTrack.durationSec || 0,
         { seekSec: 0, autoplay: true },
       );
-      this._clearRelayRef();
       if (!result?.aborted && this.currentTrack?.queueItemId === nextTrack.queueItemId) {
         this.playbackState = 'playing';
         this.playbackError = null;
@@ -927,7 +929,7 @@ export class RoomInstance {
         );
       }
     } catch (err) {
-      this._clearRelayRef();
+      this.cancelClientRelay();
       console.error(`[Room:${this.pin}] Failed to load ${nextTrack.videoId}:`, err?.message || err);
       if (this.currentTrack?.queueItemId !== nextTrack.queueItemId) return;
 

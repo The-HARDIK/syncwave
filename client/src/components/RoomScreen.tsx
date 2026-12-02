@@ -225,7 +225,7 @@ export function RoomScreen({ onLeaveNavigate }: { onLeaveNavigate: () => void })
         : catalogTracks;
 
   return (
-    <div className="min-h-dvh bg-[#0B0B0D] pb-[calc(5.5rem+env(safe-area-inset-bottom))] sm:pb-16">
+    <div className="min-h-dvh bg-[#0B0B0D] pb-[calc(6.75rem+env(safe-area-inset-bottom))] sm:pb-16">
       {/* Screen-reader live region for Now Playing changes */}
       <div className="sr-only" aria-live="polite" aria-atomic="true">
         {activeTrack
@@ -521,50 +521,57 @@ export function RoomScreen({ onLeaveNavigate }: { onLeaveNavigate: () => void })
         />
       </main>
 
-      {/* Sticky 375px Mobile Bottom Mini-Player */}
+      {/* Floating 375px Mobile Mini-Player Card */}
       {activeTrack && (
-        <div className="surface-glass fixed inset-x-0 bottom-0 z-40 border-x-0 border-b-0 sm:hidden">
-          <div className="h-[2px] w-full bg-white/[0.1]">
-            <div className="h-full bg-[#2EB88A]" style={{ width: `${miniProgressPct}%` }} />
-          </div>
-          <div className="flex items-center justify-between gap-3 px-4 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))]">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <img
-                src={activeTrack.artwork}
-                alt={activeTrack.title}
-                className="h-10 w-10 shrink-0 rounded-[8px] object-cover"
-              />
-              <div className="min-w-0">
-                <p className="truncate text-xs font-medium text-[#F4F4F5]">{activeTrack.title}</p>
-                <p className="truncate text-[11px] text-[#A1A1AA]">{activeTrack.artist}</p>
-              </div>
+        <div className="pointer-events-none fixed inset-x-3 bottom-[max(0.75rem,env(safe-area-inset-bottom))] z-40 sm:hidden">
+          <div className="pointer-events-auto overflow-hidden rounded-[16px] border border-white/[0.12] bg-[#141419]/[0.96] shadow-[0_14px_36px_rgba(0,0,0,0.82)] backdrop-blur-xl">
+            <div className="h-[2px] w-full bg-white/[0.1]">
+              <div className="h-full bg-[#2EB88A]" style={{ width: `${miniProgressPct}%` }} />
             </div>
+            <div className="flex items-center justify-between gap-3 px-3 py-2.5">
+              <button
+                type="button"
+                onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+                className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                title="Scroll to player"
+              >
+                <img
+                  src={activeTrack.artwork}
+                  alt={activeTrack.title}
+                  className="h-10 w-10 shrink-0 rounded-[8px] border border-white/[0.08] object-cover"
+                />
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-medium text-[#F4F4F5]">{activeTrack.title}</p>
+                  <p className="truncate text-[11px] text-[#A1A1AA]">{activeTrack.artist}</p>
+                </div>
+              </button>
 
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                disabled={controlsLockedForMe || isLoading}
-                onClick={isPlaying ? sw.pause : sw.play}
-                aria-label={isPlaying ? 'Pause' : 'Play'}
-                className="flex h-11 w-11 items-center justify-center rounded-full bg-[#F4F4F5] text-[#0B0B0D] disabled:opacity-35"
-              >
-                {isLoading ? (
-                  <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />
-                ) : isPlaying ? (
-                  <Pause className="h-4 w-4" strokeWidth={1.75} />
-                ) : (
-                  <Play className="h-4 w-4 translate-x-0.5" strokeWidth={1.75} />
-                )}
-              </button>
-              <button
-                type="button"
-                disabled={controlsLockedForMe}
-                onClick={sw.next}
-                aria-label="Next track"
-                className="flex h-10 w-10 items-center justify-center rounded-[10px] border border-white/[0.08] bg-white/[0.04] text-[#F4F4F5] disabled:opacity-35"
-              >
-                <SkipForward className="h-4 w-4" strokeWidth={1.5} />
-              </button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={controlsLockedForMe || isLoading}
+                  onClick={isPlaying ? sw.pause : sw.play}
+                  aria-label={isPlaying ? 'Pause' : 'Play'}
+                  className="flex h-11 w-11 items-center justify-center rounded-full bg-[#F4F4F5] text-[#0B0B0D] disabled:opacity-35"
+                >
+                  {isLoading ? (
+                    <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.5} />
+                  ) : isPlaying ? (
+                    <Pause className="h-4 w-4" strokeWidth={1.75} />
+                  ) : (
+                    <Play className="h-4 w-4 translate-x-0.5" strokeWidth={1.75} />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={controlsLockedForMe}
+                  onClick={sw.next}
+                  aria-label="Next track"
+                  className="flex h-10 w-10 items-center justify-center rounded-[10px] border border-white/[0.08] bg-white/[0.05] text-[#F4F4F5] disabled:opacity-35"
+                >
+                  <SkipForward className="h-4 w-4" strokeWidth={1.5} />
+                </button>
+              </div>
             </div>
           </div>
         </div>

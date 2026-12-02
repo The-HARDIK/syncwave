@@ -207,29 +207,34 @@ async function postRelayChunk(
   const payload = new Uint8Array(new ArrayBuffer(chunkData.byteLength));
   payload.set(chunkData);
 
-  const res = await fetch(
-    `${serverUrl}/api/audio-relay/${encodeURIComponent(relayId)}/chunk?${qs.toString()}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: payload,
-      signal,
-    },
-  );
-
-  let json: { ok?: boolean; aborted?: boolean; error?: string } = {};
+  const { signal: postSignal, cleanup } = linkAbortSignals(signal, 15000);
   try {
-    json = await res.json();
-  } catch {
-    // Non-JSON response
+    const res = await fetch(
+      `${serverUrl}/api/audio-relay/${encodeURIComponent(relayId)}/chunk?${qs.toString()}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: payload,
+        signal: postSignal,
+      },
+    );
+
+    let json: { ok?: boolean; aborted?: boolean; error?: string } = {};
+    try {
+      json = await res.json();
+    } catch {
+      // Non-JSON response
+    }
+    if (res.status === 410 || json.aborted) {
+      return { ok: false, aborted: true, error: json.error || 'Relay aborted' };
+    }
+    if (!res.ok || !json.ok) {
+      throw new Error(json.error || `Relay upload HTTP ${res.status}`);
+    }
+    return { ok: true, aborted: false };
+  } finally {
+    cleanup();
   }
-  if (res.status === 410 || json.aborted) {
-    return { ok: false, aborted: true, error: json.error || 'Relay aborted' };
-  }
-  if (!res.ok || !json.ok) {
-    throw new Error(json.error || `Relay upload HTTP ${res.status}`);
-  }
-  return { ok: true, aborted: false };
 }
 
 function concatUint8Chunks(chunks: Uint8Array[], totalLength: number): Uint8Array {
@@ -430,6 +435,7 @@ async function streamCandidateViaRange(
       }
 
       const buf = new Uint8Array(await rangeRes.arrayBuffer());
+      cleanup();
       if (outerSignal.aborted) return { aborted: true };
 
       if (buf.byteLength === 0) {

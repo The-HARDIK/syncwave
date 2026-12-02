@@ -34,9 +34,9 @@ export function unlockAudioSync(audioEl: HTMLAudioElement | null): void {
 
   audioEl.setAttribute('playsinline', '');
   audioEl.disableRemotePlayback = true;
-  audioEl.muted = false;
 
   if (!audioEl.srcObject) {
+    audioEl.muted = false;
     audioEl.src = SILENT_WAV_DATA_URI;
   }
 
@@ -56,9 +56,8 @@ export async function resumeAudioSession(
   lkRoom: Room | null,
   audioEl: HTMLAudioElement | null,
 ): Promise<boolean> {
-  const ctx = ensureAudioContext();
-  if (ctx && ctx.state === 'suspended') {
-    await ctx.resume().catch(() => {});
+  if (sharedAudioContext && sharedAudioContext.state === 'suspended') {
+    await sharedAudioContext.resume().catch(() => {});
   }
   if (lkRoom) {
     await lkRoom.startAudio().catch(() => {});

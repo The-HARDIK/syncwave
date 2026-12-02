@@ -251,6 +251,8 @@ export class AudioPipeline {
     onTrackDuration,
     onError,
     onRelayNeeded,
+    onRelayComplete,
+    onRelayDisposed,
     onRelayStatusChange,
   } = {}) {
     this.roomPin = roomPin;
@@ -259,6 +261,8 @@ export class AudioPipeline {
     this.onTrackDuration = onTrackDuration || (() => {});
     this.onError = onError || ((err) => console.error(`[AudioPipeline:${this.roomPin}]`, err));
     this.onRelayNeeded = onRelayNeeded || null;
+    this.onRelayComplete = onRelayComplete || null;
+    this.onRelayDisposed = onRelayDisposed || null;
     this.onRelayStatusChange = onRelayStatusChange || (() => {});
 
     this.room = null;
@@ -374,6 +378,7 @@ export class AudioPipeline {
       relay.firstChunkResolve = null;
       reject(new Error('Track load superseded'));
     }
+    this.onRelayDisposed?.(relay.relayId);
     const tmpPath = relay.tmpPath;
     if (tmpPath) {
       setTimeout(() => {
@@ -756,10 +761,19 @@ export class AudioPipeline {
     this.currentInstance = session.sourceLabel;
     this.captureBackend = session.sourceLabel;
 
-    await this.spawnStreamFfmpeg('pipe:0', seekSec, generation, {
-      waitForPrebuffer: true,
-      relaySession: session,
-    });
+    try {
+      await this.spawnStreamFfmpeg('pipe:0', seekSec, generation, {
+        waitForPrebuffer: true,
+        relaySession: session,
+      });
+    } catch (err) {
+      if (this.activeRelay === session) {
+        this.currentStreamUrl = null;
+        this.currentInstance = null;
+        this.cleanupActiveRelay();
+      }
+      throw err;
+    }
     if (generation !== this.loadGeneration) return { aborted: true };
 
     this.trackPlaying = autoplay;
@@ -841,6 +855,7 @@ export class AudioPipeline {
       }
       if (done) {
         session.uploadComplete = true;
+        this.onRelayComplete?.(relayId);
       }
       session.notify();
 
@@ -1060,7 +1075,7 @@ export class AudioPipeline {
                 reject(new Error('FFmpeg timed out waiting for audio prebuffer'));
               }
             }
-          }, 12000);
+          }, isPipe && seekSec > 0 ? 20000 : 12000);
         })
       : Promise.resolve();
 
@@ -1261,14 +1276,15 @@ export class AudioPipeline {
       });
       return true;
     }
-    this.trackPlaying = true;
     if (this.ffmpegProc) {
+      this.trackPlaying = true;
       this.stdoutPaused = false;
       this.ffmpegProc.stdout?.resume();
-    } else if (!this.streamEof) {
-      await this.seekTo(this.getCurrentTimeSec(), { keepPaused: false });
+      return true;
     }
-    return true;
+    const targetSec = this.streamEof ? 0 : this.getCurrentTimeSec();
+    const res = await this.seekTo(targetSec, { keepPaused: false });
+    return Boolean(res?.ok !== false && !res?.aborted);
   }
 
   async pause() {
@@ -1289,6 +1305,9 @@ export class AudioPipeline {
     const pos = Math.max(0, Math.min(requested, safeCeiling));
 
     const generation = ++this.loadGeneration;
+    if (this.activeRelay && !this.activeRelay.aborted) {
+      this.activeRelay.generation = generation;
+    }
     const shouldPlay =
       typeof keepPaused === 'boolean' ? !keepPaused : this.trackPlaying;
 
