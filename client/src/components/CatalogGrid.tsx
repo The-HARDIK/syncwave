@@ -1,6 +1,6 @@
 'use client';
 
-import { Plus, Check, RefreshCw, AlertCircle, Play, ListPlus, Sparkles } from 'lucide-react';
+import { Plus, Check, RefreshCw, AlertCircle, Play, ListPlus } from 'lucide-react';
 import type { CatalogPlaylist, Track } from '@/lib/types';
 
 interface CatalogGridProps {
@@ -15,20 +15,12 @@ interface CatalogGridProps {
   error?: string | null;
   onRetry?: () => void;
   currentVideoId?: string | null;
+  isPlaying?: boolean;
+  controlsLockedForMe?: boolean;
   recentlyAddedIds: Set<string>;
   onAddTrack: (track: Track) => void;
-  onPlayNow?: (track: Track) => void;
+  onPlayNow: (track: Track) => void;
 }
-
-const PLAYLIST_ACCENTS: Record<string, string> = {
-  'must-listen': 'from-emerald-500/25 via-teal-500/15 to-zinc-900 border-emerald-400/35',
-  hindi: 'from-rose-500/25 via-orange-500/15 to-zinc-900 border-rose-400/35',
-  punjabi: 'from-amber-500/25 via-yellow-500/15 to-zinc-900 border-amber-400/35',
-  haryanvi: 'from-violet-500/25 via-fuchsia-500/15 to-zinc-900 border-violet-400/35',
-  english: 'from-sky-500/25 via-indigo-500/15 to-zinc-900 border-sky-400/35',
-  soft: 'from-teal-500/25 via-cyan-500/15 to-zinc-900 border-teal-400/35',
-  'trending-live': 'from-red-500/25 via-pink-500/15 to-zinc-900 border-red-400/35',
-};
 
 function formatDuration(sec: number): string {
   if (!sec || sec <= 0) return 'LIVE';
@@ -53,6 +45,8 @@ export function CatalogGrid({
   error,
   onRetry,
   currentVideoId,
+  isPlaying = false,
+  controlsLockedForMe = false,
   recentlyAddedIds,
   onAddTrack,
   onPlayNow,
@@ -60,54 +54,50 @@ export function CatalogGrid({
   const activePlaylist = playlists?.find((p) => p.id === selectedPlaylistId) || playlists?.[0];
 
   return (
-    <section className="space-y-5">
+    <section aria-label="Track Catalog" className="space-y-5">
+      {/* Horizontally Scrollable Playlist Chip Row */}
       {playlists && playlists.length > 0 && onSelectPlaylist && (
-        <div className="space-y-3">
+        <div className="space-y-2.5">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-emerald-400" />
-              <h3 className="text-sm font-bold tracking-tight text-white sm:text-base">
-                Curated Vibe Playlists
-              </h3>
-            </div>
+            <h3 className="text-[11px] font-medium uppercase tracking-[0.06em] text-[#A1A1AA]">
+              Playlists
+            </h3>
             {activePlaylist && onQueuePlaylist && activePlaylist.tracks.length > 0 && (
               <button
                 type="button"
+                disabled={controlsLockedForMe}
                 onClick={() => onQueuePlaylist(activePlaylist.tracks)}
-                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500 hover:text-zinc-950"
+                className="inline-flex items-center gap-1.5 rounded-[8px] border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-xs font-medium text-[#F4F4F5] transition-colors duration-150 hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-35"
               >
-                <ListPlus className="h-3.5 w-3.5" />
+                <ListPlus className="h-3.5 w-3.5 text-[#2EB88A]" strokeWidth={1.5} />
                 Queue {activePlaylist.name}
               </button>
             )}
           </div>
 
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+          <div className="no-scrollbar -mx-4 flex items-center gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:px-0">
             {playlists.map((pl) => {
               const isSelected = activePlaylist?.id === pl.id;
-              const accent =
-                PLAYLIST_ACCENTS[pl.id] ||
-                'from-zinc-700/25 via-zinc-800/15 to-zinc-900 border-white/15';
               return (
                 <button
                   key={pl.id}
                   type="button"
                   onClick={() => onSelectPlaylist(pl.id)}
-                  className={`group relative overflow-hidden rounded-2xl border bg-gradient-to-br p-3 text-left transition ${
+                  className={`relative shrink-0 rounded-[12px] border px-3.5 py-2 text-left transition-colors duration-150 ease-out ${
                     isSelected
-                      ? `${accent} ring-1 ring-white/25 shadow-lg`
-                      : 'border-white/8 bg-zinc-900/60 from-zinc-900 to-zinc-950 hover:border-white/20 hover:bg-zinc-900'
+                      ? 'border-white/20 bg-white/[0.08] text-[#F4F4F5]'
+                      : 'border-white/[0.08] bg-white/[0.03] text-[#A1A1AA] hover:border-white/15 hover:text-[#F4F4F5]'
                   }`}
                 >
-                  <span className="inline-block rounded-full bg-black/40 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-300">
-                    {pl.tag}
-                  </span>
-                  <p className="mt-2 truncate text-xs font-bold text-white sm:text-sm">
-                    {pl.name}
-                  </p>
-                  <p className="mt-0.5 line-clamp-1 text-[11px] text-zinc-400">
-                    {pl.tracks.length} tracks
-                  </p>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-medium whitespace-nowrap">{pl.name}</span>
+                    <span className="font-mono text-[11px] tabular-nums text-[#71717A]">
+                      {pl.tracks.length}
+                    </span>
+                  </div>
+                  {isSelected && (
+                    <span className="absolute inset-x-3 bottom-0 h-[2px] rounded-full bg-[#2EB88A]" />
+                  )}
                 </button>
               );
             })}
@@ -116,99 +106,145 @@ export function CatalogGrid({
       )}
 
       <div className="flex items-baseline justify-between gap-2">
-        <div>
-          <h3 className="text-base font-bold tracking-tight text-white sm:text-lg">{title}</h3>
-          {subtitle && <p className="text-xs text-zinc-500">{subtitle}</p>}
+        <div className="min-w-0">
+          <h3 className="truncate text-base font-semibold tracking-[-0.015em] text-[#F4F4F5]">
+            {title}
+          </h3>
+          {subtitle && <p className="mt-0.5 truncate text-xs text-[#71717A]">{subtitle}</p>}
         </div>
       </div>
 
       {error ? (
-        <div className="flex flex-col items-center justify-center gap-3 rounded-3xl border border-rose-500/20 bg-rose-500/5 px-5 py-10 text-center">
-          <AlertCircle className="h-6 w-6 text-rose-400" />
+        <div className="surface-subtle flex flex-col items-center justify-center gap-3 rounded-[16px] px-5 py-10 text-center">
+          <AlertCircle className="h-5 w-5 text-rose-400" strokeWidth={1.5} />
           <div className="space-y-1">
-            <p className="text-sm font-semibold text-rose-200">Unable to load tracks</p>
-            <p className="text-xs text-rose-300/75">{error}</p>
+            <p className="text-sm font-medium text-[#F4F4F5]">Unable to load tracks</p>
+            <p className="text-xs text-[#A1A1AA]">{error}</p>
           </div>
           {onRetry && (
             <button
               type="button"
               onClick={onRetry}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400"
+              className="inline-flex items-center gap-1.5 rounded-[10px] bg-[#F4F4F5] px-3.5 py-2 text-xs font-medium text-[#0B0B0D] transition-opacity hover:opacity-90"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
               Retry
             </button>
           )}
         </div>
       ) : loading ? (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
           {Array.from({ length: 8 }).map((_, idx) => (
             <div
               key={idx}
-              className="h-24 animate-pulse rounded-2xl border border-white/5 bg-zinc-900/55"
+              className="skeleton-shimmer h-16 rounded-[12px] border border-white/[0.06]"
             />
           ))}
         </div>
       ) : tracks.length === 0 ? (
-        <div className="rounded-2xl border border-white/10 bg-zinc-900/40 px-4 py-10 text-center text-sm text-zinc-500">
+        <div className="surface-subtle rounded-[16px] px-4 py-10 text-center text-sm text-[#71717A]">
           No tracks found. Try another search term.
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
           {tracks.map((track) => {
             const added = recentlyAddedIds.has(track.videoId);
             const isNowPlaying = currentVideoId === track.videoId;
             return (
               <div
                 key={track.videoId}
-                className={`group flex items-center gap-3.5 rounded-2xl border p-2.5 transition duration-200 ${
+                className={`group flex items-center gap-3 rounded-[12px] border p-2 transition-colors duration-150 ease-out ${
                   isNowPlaying
-                    ? 'border-emerald-500/40 bg-emerald-500/10'
-                    : 'border-white/8 bg-zinc-900/55 hover:border-white/20 hover:bg-zinc-900/90'
+                    ? 'border-[#2EB88A]/35 bg-[#2EB88A]/[0.08]'
+                    : 'border-white/[0.08] bg-white/[0.03] hover:border-white/15 hover:bg-white/[0.055]'
                 }`}
               >
                 <button
                   type="button"
-                  onClick={() => (onPlayNow ? onPlayNow(track) : onAddTrack(track))}
-                  title="Play now"
-                  className="relative h-16 w-20 shrink-0 overflow-hidden rounded-xl bg-zinc-950 text-left shadow-md"
+                  disabled={controlsLockedForMe}
+                  onClick={() => onPlayNow(track)}
+                  title={`Play ${track.title}`}
+                  aria-label={`Play ${track.title}`}
+                  className="relative h-12 w-12 shrink-0 overflow-hidden rounded-[8px] bg-[#121216] disabled:cursor-not-allowed"
                 >
                   <img
                     src={track.artwork}
                     alt={track.title}
-                    className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                    className="h-full w-full object-cover"
                   />
-                  <span className="absolute bottom-1 right-1 rounded-md bg-black/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-zinc-100 backdrop-blur-sm">
-                    {formatDuration(track.durationSec)}
-                  </span>
                   <div
-                    className={`absolute inset-0 flex items-center justify-center bg-black/45 transition ${
-                      isNowPlaying ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                    className={`absolute inset-0 flex items-center justify-center bg-black/55 transition-opacity duration-150 ${
+                      isNowPlaying ? 'opacity-0 group-hover:opacity-100' : 'opacity-0 group-hover:opacity-100'
                     }`}
                   >
-                    <Play className="h-5 w-5 fill-emerald-400 text-emerald-400" />
+                    <Play className="h-4 w-4 text-[#F4F4F5]" strokeWidth={1.75} />
                   </div>
                 </button>
 
-                <div className="min-w-0 flex-1">
-                  <p className="line-clamp-2 text-xs font-semibold leading-snug text-zinc-100 group-hover:text-white">
-                    {track.title}
+                <button
+                  type="button"
+                  disabled={controlsLockedForMe}
+                  onClick={() => onPlayNow(track)}
+                  className="min-w-0 flex-1 text-left disabled:cursor-not-allowed"
+                >
+                  <div className="flex items-center gap-2">
+                    {isNowPlaying && (
+                      <span
+                        aria-hidden="true"
+                        className="flex h-3 shrink-0 items-end gap-[2px]"
+                      >
+                        <span
+                          className={`w-[2px] rounded-full bg-[#2EB88A] ${
+                            isPlaying ? 'eq-bar h-3' : 'h-1.5'
+                          }`}
+                        />
+                        <span
+                          className={`w-[2px] rounded-full bg-[#2EB88A] ${
+                            isPlaying ? 'eq-bar h-3' : 'h-2.5'
+                          }`}
+                        />
+                        <span
+                          className={`w-[2px] rounded-full bg-[#2EB88A] ${
+                            isPlaying ? 'eq-bar h-3' : 'h-1.5'
+                          }`}
+                        />
+                      </span>
+                    )}
+                    <p
+                      title={track.title}
+                      className={`truncate text-sm font-medium ${
+                        isNowPlaying ? 'text-[#2EB88A]' : 'text-[#F4F4F5]'
+                      }`}
+                    >
+                      {track.title}
+                    </p>
+                  </div>
+                  <p title={track.artist} className="mt-0.5 truncate text-xs text-[#A1A1AA]">
+                    {track.artist}
                   </p>
-                  <p className="mt-1 truncate text-[11px] text-zinc-400">{track.artist}</p>
-                </div>
+                </button>
+
+                <span className="hidden font-mono text-[11px] tabular-nums text-[#71717A] sm:inline">
+                  {formatDuration(track.durationSec)}
+                </span>
 
                 <button
                   type="button"
+                  disabled={controlsLockedForMe}
                   onClick={() => onAddTrack(track)}
                   aria-label={`Add ${track.title} to queue`}
                   title="Add to queue"
-                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border text-xs font-medium transition active:scale-90 ${
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-35 ${
                     added
-                      ? 'border-emerald-400/50 bg-emerald-500 text-zinc-950 shadow-md shadow-emerald-500/25'
-                      : 'border-white/10 bg-zinc-950/90 text-zinc-200 hover:border-emerald-400/60 hover:bg-emerald-400 hover:text-zinc-950'
+                      ? 'border-[#2EB88A]/45 bg-[#2EB88A] text-[#071410]'
+                      : 'border-white/[0.08] bg-white/[0.04] text-[#A1A1AA] hover:border-white/20 hover:text-[#F4F4F5]'
                   }`}
                 >
-                  {added ? <Check className="h-4 w-4 stroke-[2.5]" /> : <Plus className="h-4 w-4" />}
+                  {added ? (
+                    <Check className="h-4 w-4" strokeWidth={1.75} />
+                  ) : (
+                    <Plus className="h-4 w-4" strokeWidth={1.5} />
+                  )}
                 </button>
               </div>
             );

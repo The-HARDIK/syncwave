@@ -1,9 +1,10 @@
 import type { Metadata, Viewport } from 'next';
+import { SyncWaveProvider } from '@/components/SyncWaveProvider';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'SyncWave — Real-Time Shared Listening',
-  description: 'Cross-platform synchronized listening room powered by WebRTC',
+  title: 'SyncWave — Synchronized Listening',
+  description: 'Real-time synchronized listening rooms powered by WebRTC',
   manifest: '/manifest.json',
   appleWebApp: {
     capable: true,
@@ -17,7 +18,7 @@ export const metadata: Metadata = {
 };
 
 export const viewport: Viewport = {
-  themeColor: '#09090b',
+  themeColor: '#0B0B0D',
   width: 'device-width',
   initialScale: 1,
   maximumScale: 1,
@@ -31,8 +32,8 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className="dark">
-      <body className="min-h-dvh bg-zinc-950 text-zinc-50 antialiased selection:bg-emerald-500/30 selection:text-emerald-200">
-        {children}
+      <body className="min-h-dvh bg-[#0B0B0D] text-[#F4F4F5] antialiased selection:bg-[#2EB88A]/25 selection:text-white">
+        <SyncWaveProvider>{children}</SyncWaveProvider>
       </body>
     </html>
   );

@@ -1,29 +1,22 @@
+import type { Room } from 'livekit-client';
 import type { RoomStatus, Track } from './types';
 
-// Tiny valid 8kHz 16-bit mono silent WAV so iOS Safari unlocks <audio> inside the tap handler
+// Tiny 8kHz 16-bit mono silent WAV so iOS Safari unlocks <audio> inside a user gesture
 const SILENT_WAV_DATA_URI =
   'data:audio/wav;base64,UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAAAAAAAAAAA==';
 
 let sharedAudioContext: AudioContext | null = null;
 let lastMetadataKey: string | null = null;
+let wakeLockSentinel: WakeLockSentinel | null = null;
 
-interface DelayedPipeline {
-  trackId: string;
-  sourceNode: MediaStreamAudioSourceNode;
-  delayNode: DelayNode;
-  gainNode: GainNode;
-}
-
-let delayedPipeline: DelayedPipeline | null = null;
-
-function ensureAudioContext(): AudioContext | null {
+export function ensureAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!AudioCtx) return null;
   if (!sharedAudioContext) {
-    sharedAudioContext = new AudioCtx({ latencyHint: 'interactive' });
+    sharedAudioContext = new AudioCtx({ latencyHint: 'playback' });
   }
   if (sharedAudioContext.state === 'suspended') {
     void sharedAudioContext.resume().catch(() => {});
@@ -32,58 +25,59 @@ function ensureAudioContext(): AudioContext | null {
 }
 
 /**
- * Returns the browser + OS audio output pipeline latency in milliseconds
- * (`baseLatency + outputLatency`), allowing fast desktop devices to compensate for
- * higher mobile/Bluetooth hardware mixers.
- */
-export function getHardwareLatencyMs(): number {
-  const ctx = sharedAudioContext;
-  if (!ctx) return 0;
-  const extended = ctx as AudioContext & { baseLatency?: number; outputLatency?: number };
-  const baseSec = typeof extended.baseLatency === 'number' ? extended.baseLatency : 0;
-  const outSec = typeof extended.outputLatency === 'number' ? extended.outputLatency : 0;
-  const totalMs = Math.round((baseSec + outSec) * 1000);
-  return Number.isFinite(totalMs) && totalMs > 0 ? Math.min(400, totalMs) : 0;
-}
-
-export function disposeAudioPipeline(): void {
-  if (!delayedPipeline) return;
-  try {
-    delayedPipeline.sourceNode.disconnect();
-    delayedPipeline.delayNode.disconnect();
-    delayedPipeline.gainNode.disconnect();
-  } catch {
-    // Ignore disconnect errors on already-torn-down nodes
-  }
-  delayedPipeline = null;
-}
-
-/**
- * Must be called synchronously inside the user's "Join Room" click/tap handler.
- * Unlocks both Web Audio (AudioContext) and HTMLMediaElement (#sync-player) on iOS Safari.
+ * Unlocks both Web Audio and the permanent <audio id="sync-player"> element
+ * synchronously inside a user tap/click handler (required on iOS Safari & mobile Chrome).
  */
 export function unlockAudioSync(audioEl: HTMLAudioElement | null): void {
   ensureAudioContext();
-
   if (!audioEl) return;
 
   audioEl.setAttribute('playsinline', '');
   audioEl.disableRemotePlayback = true;
   audioEl.muted = false;
-  audioEl.srcObject = null;
-  audioEl.src = SILENT_WAV_DATA_URI;
+
+  if (!audioEl.srcObject) {
+    audioEl.src = SILENT_WAV_DATA_URI;
+  }
 
   const playPromise = audioEl.play();
   if (playPromise && typeof playPromise.catch === 'function') {
     playPromise.catch(() => {
-      // If browser still blocks before stream attachment, subsequent attachRemoteAudioStream retries.
+      // Subsequent attachRemoteAudioStream / Enable Audio tap retries cleanly
     });
   }
 }
 
 /**
- * Transitions the already-unlocked #sync-player element from the silent WAV URI
- * to the live LiveKit remote MediaStreamTrack.
+ * Resumes LiveKit audio, AudioContext, and paused <audio> playback safely after
+ * a mobile gesture or visibility return without muting or detaching the stream.
+ */
+export async function resumeAudioSession(
+  lkRoom: Room | null,
+  audioEl: HTMLAudioElement | null,
+): Promise<boolean> {
+  const ctx = ensureAudioContext();
+  if (ctx && ctx.state === 'suspended') {
+    await ctx.resume().catch(() => {});
+  }
+  if (lkRoom) {
+    await lkRoom.startAudio().catch(() => {});
+  }
+  if (audioEl && audioEl.srcObject) {
+    try {
+      if (audioEl.paused) {
+        await audioEl.play();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return lkRoom ? lkRoom.canPlaybackAudio : true;
+}
+
+/**
+ * Attaches the live WebRTC MediaStreamTrack to the permanent <audio id="sync-player">.
  */
 export async function attachRemoteAudioStream(
   audioEl: HTMLAudioElement | null,
@@ -106,120 +100,59 @@ export async function attachRemoteAudioStream(
 }
 
 /**
- * Applies local volume, mute, and optional Web Audio DelayNode offset (0..500ms).
- * When delayMs === 0, audio plays natively through #sync-player for rock-solid background playback.
- * When delayMs > 0, #sync-player stays silently active to keep WebRTC pulling frames while
- * Web Audio DelayNode delays output with millisecond precision.
+ * Applies native local volume & mute cleanly on <audio id="sync-player">.
+ * Local play/pause buttons never pause this element; live playback stays continuous.
  */
 export function applyAudioOutputSettings(
   audioEl: HTMLAudioElement | null,
-  mediaStreamTrack: MediaStreamTrack | null,
-  opts: { volume: number; muted: boolean; delayMs: number },
+  opts: { volume: number; muted: boolean },
 ): void {
+  if (!audioEl) return;
   const safeVol = Math.max(0, Math.min(1, opts.volume));
-  const safeDelayMs = Math.max(0, Math.min(500, opts.delayMs));
-
-  if (safeDelayMs <= 0 || !mediaStreamTrack) {
-    disposeAudioPipeline();
-    if (audioEl) {
-      audioEl.muted = opts.muted || safeVol === 0;
-      audioEl.volume = safeVol;
-    }
-    return;
-  }
-
-  const ctx = ensureAudioContext();
-  if (!ctx) {
-    if (audioEl) {
-      audioEl.muted = opts.muted || safeVol === 0;
-      audioEl.volume = safeVol;
-    }
-    return;
-  }
-
-  // Keep underlying <audio> element active & silent (LiveKit/Chromium crbug 933677 requirement)
-  if (audioEl) {
-    audioEl.volume = 0;
-    audioEl.muted = true;
-  }
-
-  if (!delayedPipeline || delayedPipeline.trackId !== mediaStreamTrack.id) {
-    disposeAudioPipeline();
-    try {
-      const stream = new MediaStream([mediaStreamTrack]);
-      const sourceNode = ctx.createMediaStreamSource(stream);
-      const delayNode = ctx.createDelay(1.0);
-      const gainNode = ctx.createGain();
-      sourceNode.connect(delayNode);
-      delayNode.connect(gainNode);
-      gainNode.connect(ctx.destination);
-      delayedPipeline = {
-        trackId: mediaStreamTrack.id,
-        sourceNode,
-        delayNode,
-        gainNode,
-      };
-    } catch {
-      // Fallback to native <audio> playback if Web Audio graph creation fails
-      if (audioEl) {
-        audioEl.muted = opts.muted || safeVol === 0;
-        audioEl.volume = safeVol;
-      }
-      return;
-    }
-  }
-
-  const delaySec = safeDelayMs / 1000;
-  const targetGain = opts.muted ? 0 : safeVol;
-  try {
-    delayedPipeline.delayNode.delayTime.setTargetAtTime(delaySec, ctx.currentTime, 0.01);
-    delayedPipeline.gainNode.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.01);
-  } catch {
-    delayedPipeline.delayNode.delayTime.value = delaySec;
-    delayedPipeline.gainNode.gain.value = targetGain;
-  }
+  audioEl.muted = opts.muted || safeVol === 0;
+  audioEl.volume = safeVol;
 }
 
 /**
- * Flushes any accumulated browser/OS audio pipeline buffer locally by cleanly re-binding
- * the active MediaStreamTrack onto #sync-player. Never emits room transport commands.
+ * Re-binds the active MediaStreamTrack onto #sync-player if user taps manual Re-sync.
  */
 export async function resyncAudioElement(
   audioEl: HTMLAudioElement | null,
   mediaStreamTrack: MediaStreamTrack | null,
-  outputOpts?: { volume: number; muted: boolean; delayMs: number },
+  outputOpts?: { volume: number; muted: boolean },
 ): Promise<boolean> {
   if (!audioEl || !mediaStreamTrack) return false;
-  disposeAudioPipeline();
   audioEl.pause();
   audioEl.srcObject = null;
-  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 25));
   const ok = await attachRemoteAudioStream(audioEl, mediaStreamTrack);
   if (outputOpts) {
-    applyAudioOutputSettings(audioEl, mediaStreamTrack, outputOpts);
+    applyAudioOutputSettings(audioEl, outputOpts);
   }
   return ok;
 }
 
-type ReceiverWithLowLatency = RTCRtpReceiver & {
+type ReceiverWithDelay = RTCRtpReceiver & {
   playoutDelayHint?: number;
   jitterBufferTarget?: number | null;
 };
 
 /**
- * Configures WebRTC jitter-buffer / playout delay directly on the underlying RTCRtpReceiver.
- * `playoutDelayHint` uses seconds (default 0.08s = 80ms);
- * `jitterBufferTarget` uses milliseconds (default 80ms).
+ * Sets a stable music-appropriate WebRTC playout buffer target (300-600ms) while preserving
+ * WebRTC's adaptive jitter buffer instead of starving mobile receivers with ultra-low delays.
  */
-export function applyLowLatencyReceiver(
+export function applyMusicBufferTarget(
   track: unknown,
   publication?: unknown,
-  delaySec = 0.08,
+  targetBufferMs = 400,
 ): void {
+  const safeMs = Math.max(300, Math.min(600, Number(targetBufferMs) || 400));
+  const delaySec = Number((safeMs / 1000).toFixed(2));
+
   const pubTrack = (publication as { track?: unknown } | undefined)?.track;
   const candidate = (pubTrack || track) as {
-    receiver?: ReceiverWithLowLatency;
-    rtpReceiver?: ReceiverWithLowLatency;
+    receiver?: ReceiverWithDelay;
+    rtpReceiver?: ReceiverWithDelay;
     setPlayoutDelay?: (delayInSeconds: number) => void;
   } | null;
 
@@ -234,25 +167,32 @@ export function applyLowLatencyReceiver(
   const receiver = candidate.receiver ?? candidate.rtpReceiver;
   if (!receiver) return;
 
-  const delayMs = Math.round(delaySec * 1000);
-
   try {
     if ('playoutDelayHint' in receiver) {
       receiver.playoutDelayHint = delaySec;
     }
     if ('jitterBufferTarget' in receiver) {
-      receiver.jitterBufferTarget = delayMs;
+      // Null keeps browser adaptive NetEQ active if user prefers automatic scaling; setting 300-600ms gives smooth headroom
+      receiver.jitterBufferTarget = safeMs;
     }
   } catch {
-    // Ignore read-only/unsupported receiver properties
+    // Ignore read-only receiver fields
   }
 }
 
-/**
- * Syncs lock-screen / Control Center metadata on iOS Safari & Android Chrome when active track changes.
- * Does NOT wire automated play/pause action callbacks to Socket.io so browser/OS interruptions stay local.
- */
-export function syncMediaSession(track: Track | null, status: RoomStatus): void {
+export interface MediaSessionHandlers {
+  onPlay?: () => void;
+  onPause?: () => void;
+  onNext?: () => void;
+  onPrevious?: () => void;
+  onSeekTo?: (seconds: number) => void;
+}
+
+export function syncMediaSession(
+  track: Track | null,
+  status: RoomStatus,
+  handlers?: MediaSessionHandlers,
+): void {
   if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
 
   try {
@@ -265,7 +205,7 @@ export function syncMediaSession(track: Track | null, status: RoomStatus): void 
         ms.metadata = new MediaMetadata({
           title: track.title,
           artist: track.artist,
-          album: 'SyncWave Live Room',
+          album: 'SyncWave',
           artwork: track.artwork
             ? [
                 { src: track.artwork, sizes: '480x360', type: 'image/jpeg' },
@@ -275,8 +215,8 @@ export function syncMediaSession(track: Track | null, status: RoomStatus): void 
         });
       } else {
         ms.metadata = new MediaMetadata({
-          title: 'SyncWave Room Ready',
-          artist: 'Queue a track to begin',
+          title: 'SyncWave',
+          artist: 'Ready for playback',
           album: 'SyncWave',
         });
       }
@@ -284,7 +224,39 @@ export function syncMediaSession(track: Track | null, status: RoomStatus): void 
 
     ms.playbackState =
       status === 'playing' ? 'playing' : status === 'paused' ? 'paused' : 'none';
+
+    if (handlers) {
+      ms.setActionHandler('play', handlers.onPlay ?? null);
+      ms.setActionHandler('pause', handlers.onPause ?? null);
+      ms.setActionHandler('nexttrack', handlers.onNext ?? null);
+      ms.setActionHandler('previoustrack', handlers.onPrevious ?? null);
+      ms.setActionHandler('seekto', (details) => {
+        if (typeof details.seekTime === 'number' && handlers.onSeekTo) {
+          handlers.onSeekTo(details.seekTime);
+        }
+      });
+    }
   } catch {
-    // Non-secure HTTP LAN origins or restricted mobile WebViews may disallow MediaSession updates
+    // Restricted mobile WebViews or HTTP origins may disallow MediaSession API
   }
+}
+
+export async function acquireScreenWakeLock(): Promise<void> {
+  if (typeof navigator === 'undefined' || !('wakeLock' in navigator)) return;
+  if (wakeLockSentinel && !wakeLockSentinel.released) return;
+  try {
+    wakeLockSentinel = await navigator.wakeLock.request('screen');
+  } catch {
+    // Wake lock request rejected (battery saver / background tab)
+  }
+}
+
+export async function releaseScreenWakeLock(): Promise<void> {
+  if (!wakeLockSentinel) return;
+  try {
+    await wakeLockSentinel.release();
+  } catch {
+    // Ignore
+  }
+  wakeLockSentinel = null;
 }

@@ -20,11 +20,14 @@ const FRAME_MS = 10;
 const FRAME_NS = BigInt(FRAME_MS) * 1_000_000n; // 10,000,000 ns (10.00 ms)
 const SAMPLES_PER_CHANNEL = (SAMPLE_RATE * FRAME_MS) / 1000; // 480
 const BYTES_PER_FRAME = SAMPLES_PER_CHANNEL * CHANNELS * 2; // 1920 bytes (s16le)
-const AUDIO_SOURCE_QUEUE_MS = 100; // 100ms native LiveKit jitter/ring buffer
-const HIGH_WATER_PCM_FRAMES = 30; // Pause FFmpeg stdout at 300ms (~57KB) to keep RAM minimal
-const LOW_WATER_PCM_FRAMES = 12; // Resume FFmpeg stdout once queue drains below 120ms
-const OPUS_TARGET_BITRATE_BPS = 96000n; // 96 kbps stereo Opus
-const MAX_RELAY_BYTES = 64 * 1024 * 1024; // 64MB disk safety cap for a single relayed track
+
+// Latency & stability budget: 250ms LiveKit ring + 350ms prebuffer + 250..650ms PCM queue
+const AUDIO_SOURCE_QUEUE_MS = 250;
+const PREBUFFER_PCM_FRAMES = 35; // 350ms before unmuting pacer on start/seek
+const HIGH_WATER_PCM_FRAMES = 65; // 650ms pause threshold (~124 KB RAM)
+const LOW_WATER_PCM_FRAMES = 25; // 250ms resume threshold
+const OPUS_TARGET_BITRATE_BPS = 128000n; // 128 kbps stereo music Opus
+const MAX_RELAY_BYTES = 64 * 1024 * 1024;
 const RELAY_WAIT_TIMEOUT_MS = 30000;
 
 export const PIPED_INSTANCES = [
@@ -60,10 +63,7 @@ export const INVIDIOUS_INSTANCES = [
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-let dynamicInvidiousCache = {
-  urls: [],
-  expiresAt: 0,
-};
+let dynamicInvidiousCache = { urls: [], expiresAt: 0 };
 let lastWorkingProvider = null;
 
 async function getDynamicInvidiousInstances() {
@@ -81,28 +81,12 @@ async function getDynamicInvidiousInstances() {
     const valid = (Array.isArray(list) ? list : [])
       .filter((entry) => entry?.[1]?.type === 'https' && typeof entry?.[1]?.uri === 'string')
       .sort((a, b) => Number(Boolean(b?.[1]?.api)) - Number(Boolean(a?.[1]?.api)));
-    const urls = valid
-      .map((entry) => entry[1].uri.trim().replace(/\/$/, ''))
-      .filter(Boolean);
-    dynamicInvidiousCache = {
-      urls,
-      expiresAt: now + 30 * 60 * 1000,
-    };
+    const urls = valid.map((entry) => entry[1].uri.trim().replace(/\/$/, '')).filter(Boolean);
+    dynamicInvidiousCache = { urls, expiresAt: now + 30 * 60 * 1000 };
     return urls;
   } catch {
     return [];
   }
-}
-
-function getCandidatePipedInstances() {
-  const configured = Array.isArray(config.pipedInstances) ? config.pipedInstances : [];
-  return Array.from(
-    new Set(
-      [...configured, ...PIPED_INSTANCES]
-        .map((url) => String(url || '').trim().replace(/\/$/, ''))
-        .filter(Boolean),
-    ),
-  );
 }
 
 function getCandidateProviders(extraInvidious = []) {
@@ -122,7 +106,7 @@ function getCandidateProviders(extraInvidious = []) {
   for (const url of configuredPiped) pushUnique('piped', url);
   for (const url of INVIDIOUS_INSTANCES) pushUnique('invidious', url);
   for (const url of extraInvidious) pushUnique('invidious', url);
-  for (const url of getCandidatePipedInstances()) pushUnique('piped', url);
+  for (const url of PIPED_INSTANCES) pushUnique('piped', url);
   return list;
 }
 
@@ -132,7 +116,7 @@ function pickBestAudioFormat(items, typeField) {
     .filter(
       (s) =>
         typeof s[typeField] === 'string' &&
-        (s[typeField].includes('audio/mp4') || s[typeField].includes('audio/webm')),
+        (s[typeField].includes('audio/webm') || s[typeField].includes('audio/mp4')),
     )
     .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
 
@@ -150,23 +134,16 @@ async function querySingleProvider(provider, cleanId) {
   const { kind, url: instance } = provider;
   if (kind === 'piped') {
     const response = await fetch(`${instance}/streams/${encodeURIComponent(cleanId)}`, {
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': BROWSER_USER_AGENT,
-      },
+      headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT },
       signal: AbortSignal.timeout(4000),
     });
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
     const bestAudio = pickBestAudioFormat(
       Array.isArray(data?.audioStreams) ? data.audioStreams : [],
       'mimeType',
     );
-    if (!bestAudio?.url) {
-      throw new Error('no playable audioStreams');
-    }
+    if (!bestAudio?.url) throw new Error('no playable audioStreams');
     return {
       url: bestAudio.url,
       mimeType: bestAudio.mimeType || 'audio/*',
@@ -180,24 +157,17 @@ async function querySingleProvider(provider, cleanId) {
   const response = await fetch(
     `${instance}/api/v1/videos/${encodeURIComponent(cleanId)}?local=true`,
     {
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': BROWSER_USER_AGENT,
-      },
+      headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT },
       signal: AbortSignal.timeout(4500),
     },
   );
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`);
-  }
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const data = await response.json();
   const bestAudio = pickBestAudioFormat(
     Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [],
     'type',
   );
-  if (!bestAudio?.url) {
-    throw new Error('no adaptive audio formats');
-  }
+  if (!bestAudio?.url) throw new Error('no adaptive audio formats');
   const resolvedUrl = bestAudio.url.startsWith('/') ? `${instance}${bestAudio.url}` : bestAudio.url;
   return {
     url: resolvedUrl,
@@ -209,15 +179,9 @@ async function querySingleProvider(provider, cleanId) {
   };
 }
 
-/**
- * Resolves the best direct audio-only stream URL for a YouTube videoId via Piped/Invidious,
- * probing candidate instances in fast concurrent batches and tracking failure diagnostics.
- */
 export async function getAudioStream(videoId, { skipInstances = new Set() } = {}) {
   const cleanId = String(videoId || '').trim();
-  if (!cleanId) {
-    throw new Error('videoId is required to resolve audio stream');
-  }
+  if (!cleanId) throw new Error('videoId is required to resolve audio stream');
 
   const extra = await getDynamicInvidiousInstances().catch(() => []);
   const providers = getCandidateProviders(extra).filter((p) => !skipInstances.has(p.url));
@@ -241,18 +205,19 @@ export async function getAudioStream(videoId, { skipInstances = new Set() } = {}
       lastWorkingProvider = { kind: winner.provider, url: winner.instance };
       return winner;
     } catch {
-      // Whole batch failed; continue to next batch
+      // Continue to next batch
     }
   }
 
   const sampleNotes = failureNotes.slice(0, 4).join(', ');
-  console.warn(`[StreamResolver] All ${providers.length} server providers failed: ${failureNotes.join(' | ')}`);
   throw new Error(
     `Server stream resolvers blocked or unavailable (${sampleNotes || 'no instances available'})`,
   );
 }
 
-function resolveFfmpegBinary() {
+let cachedFfmpegBin = undefined;
+export function resolveFfmpegBinary() {
+  if (cachedFfmpegBin !== undefined) return cachedFfmpegBin;
   const candidates = [config.ffmpegPath];
   if (process.platform === 'win32' && config.ffmpegPath === 'ffmpeg') {
     const localAppData = process.env.LOCALAPPDATA || '';
@@ -270,18 +235,31 @@ function resolveFfmpegBinary() {
       windowsHide: true,
     });
     if (res.status === 0) {
+      cachedFfmpegBin = bin;
       return bin;
     }
   }
+  cachedFfmpegBin = null;
   return null;
 }
 
 export class AudioPipeline {
-  constructor({ onTrackEnded, onPlaybackProgress, onError, onRelayNeeded } = {}) {
+  constructor({
+    roomPin = 'main',
+    livekitRoomName,
+    onTrackEnded,
+    onTrackDuration,
+    onError,
+    onRelayNeeded,
+    onRelayStatusChange,
+  } = {}) {
+    this.roomPin = roomPin;
+    this.livekitRoomName = livekitRoomName || `${config.livekitRoomPrefix}-${roomPin}`;
     this.onTrackEnded = onTrackEnded || (() => {});
-    this.onPlaybackProgress = onPlaybackProgress || (() => {});
-    this.onError = onError || ((err) => console.error('[AudioPipeline]', err));
+    this.onTrackDuration = onTrackDuration || (() => {});
+    this.onError = onError || ((err) => console.error(`[AudioPipeline:${this.roomPin}]`, err));
     this.onRelayNeeded = onRelayNeeded || null;
+    this.onRelayStatusChange = onRelayStatusChange || (() => {});
 
     this.room = null;
     this.audioSource = null;
@@ -299,6 +277,7 @@ export class AudioPipeline {
     this.connected = false;
     this.captureBackend = 'piped-ffmpeg';
     this.captureMode = 'piped-ffmpeg';
+    this.relayStatus = { mode: 'idle', label: 'Idle', clientId: null, memberName: null };
 
     this.pcmRemainder = Buffer.alloc(0);
     this.pcmFrameQueue = [];
@@ -314,17 +293,50 @@ export class AudioPipeline {
     this.activeRelay = null;
     this.trackPlaying = false;
     this.streamEof = false;
+    this.isSeeking = false;
     this.endedReportedForGeneration = -1;
     this.baseOffsetSec = 0;
     this.framesConsumed = 0;
     this.trackDurationSec = 0;
-    this.lastProgressReportMs = 0;
+    this.durationReportedForGeneration = -1;
 
     this.droppedFrames = 0;
     this.totalFrames = 0;
     this.pacedFrames = 0;
+    this.underrunFrames = 0;
     this.nonZeroAudioDetected = false;
     this.maxPeakSample = 0;
+  }
+
+  setRelayStatus(next) {
+    this.relayStatus = { ...this.relayStatus, ...next };
+    this.onRelayStatusChange(this.relayStatus);
+  }
+
+  getStatus() {
+    return {
+      connected: this.connected,
+      roomPin: this.roomPin,
+      roomName: this.livekitRoomName,
+      captureBackend: this.captureBackend,
+      captureMode: this.captureMode,
+      pipedInstance: this.currentInstance,
+      relayStatus: this.relayStatus,
+      ffmpegAvailable: Boolean(this.ffmpegBin),
+      currentVideoId: this.currentVideoId,
+      playing: this.trackPlaying,
+      currentTime: this.getCurrentTimeSec(),
+      duration: this.trackDurationSec,
+      generation: this.loadGeneration,
+      totalFrames: this.totalFrames,
+      pacedFrames: this.pacedFrames,
+      droppedFrames: this.droppedFrames,
+      underrunFrames: this.underrunFrames,
+      bufferedFrames: this.pcmFrameQueue.length,
+      bufferedMs: this.pcmFrameQueue.length * FRAME_MS,
+      nonZeroAudioDetected: this.nonZeroAudioDetected,
+      maxPeakSample: this.maxPeakSample,
+    };
   }
 
   getRelayStatus() {
@@ -336,6 +348,10 @@ export class AudioPipeline {
       uploadComplete: this.activeRelay.uploadComplete,
       writtenBytes: this.activeRelay.writtenBytes,
     };
+  }
+
+  getCurrentTimeSec() {
+    return Math.max(0, this.baseOffsetSec + (this.framesConsumed * FRAME_MS) / 1000);
   }
 
   abortPendingLoad() {
@@ -362,53 +378,19 @@ export class AudioPipeline {
     if (tmpPath) {
       setTimeout(() => {
         fs.promises.unlink(tmpPath).catch(() => {});
-      }, 200);
+      }, 250);
     }
-  }
-
-  getStatus() {
-    return {
-      connected: this.connected,
-      captureBackend: this.captureBackend,
-      captureMode: this.captureMode,
-      pipedInstance: this.currentInstance,
-      roomName: config.livekitRoomName,
-      ffmpegAvailable: Boolean(this.ffmpegBin),
-      currentVideoId: this.currentVideoId,
-      playing: this.trackPlaying,
-      currentTime: this.getCurrentTimeSec(),
-      duration: this.trackDurationSec,
-      totalFrames: this.totalFrames,
-      pacedFrames: this.pacedFrames,
-      droppedFrames: this.droppedFrames,
-      bufferedFrames: this.pcmFrameQueue.length,
-      nonZeroAudioDetected: this.nonZeroAudioDetected,
-      maxPeakSample: this.maxPeakSample,
-    };
-  }
-
-  getCurrentTimeSec() {
-    return Math.max(0, this.baseOffsetSec + (this.framesConsumed * FRAME_MS) / 1000);
-  }
-
-  getPlaybackState() {
-    return {
-      currentTime: this.getCurrentTimeSec(),
-      duration: this.trackDurationSec,
-      paused: !this.trackPlaying,
-      ended: this.streamEof && this.pcmFrameQueue.length === 0,
-    };
   }
 
   async createBroadcasterToken() {
     const token = new AccessToken(config.livekitApiKey, config.livekitApiSecret, {
-      identity: 'syncwave-broadcaster',
-      name: 'SyncWave Stream',
+      identity: `syncwave-broadcaster-${this.roomPin}`,
+      name: `SyncWave Stream (${this.roomPin})`,
       ttl: '24h',
     });
     token.addGrant({
       roomJoin: true,
-      room: config.livekitRoomName,
+      room: this.livekitRoomName,
       canPublish: true,
       canSubscribe: false,
       canPublishData: false,
@@ -446,14 +428,14 @@ export class AudioPipeline {
 
       this.connected = true;
       console.log(
-        `[AudioPipeline] Published 96kbps stereo Opus WebRTC track (dtx=false, red=true, queueMs=${AUDIO_SOURCE_QUEUE_MS}) to LiveKit (${config.livekitUrl}, room=${config.livekitRoomName})`,
+        `[AudioPipeline:${this.roomPin}] Published 128kbps stereo Opus track (dtx=false, red=true, queueMs=${AUDIO_SOURCE_QUEUE_MS}) to ${this.livekitRoomName}`,
       );
 
       this.startPacerLoop();
     } catch (err) {
       this.connected = false;
       console.warn(
-        `[AudioPipeline] LiveKit connection failed (${err?.message || err}). Retrying in 5s...`,
+        `[AudioPipeline:${this.roomPin}] LiveKit connect failed (${err?.message || err}). Retrying in 5s...`,
       );
       this.scheduleReconnect();
     }
@@ -463,14 +445,14 @@ export class AudioPipeline {
     if (!this.running || this.reconnectTimer) return;
     this.reconnectTimer = setTimeout(async () => {
       this.reconnectTimer = null;
-      await this.cleanupLiveKit();
+      await this.cleanupLiveKit({ keepTrackState: true });
       await this.connectAndPublish();
     }, 5000);
   }
 
   /**
-   * Strict 10.00ms frame pacer driven by process.hrtime.bigint().
-   * Streams track PCM at exact 1.0x real-time when playing, and silence when paused/idle.
+   * Strict 10.00ms monotonic-clock PCM pacer driven by process.hrtime.bigint().
+   * Outputs buffered PCM at 1.0x real-time when playing, or silence on underrun/pause.
    */
   startPacerLoop() {
     this.stopPacerLoop();
@@ -493,18 +475,20 @@ export class AudioPipeline {
       if (!this.pacerActive || !this.running || !this.audioSource) return;
 
       let nowNs = process.hrtime.bigint();
-
-      // If event loop stalled >50ms, snap deadline to avoid dumping burst frames
-      if (nowNs - nextDeadlineNs > 50_000_000n) {
+      if (nowNs - nextDeadlineNs > 60_000_000n) {
         nextDeadlineNs = nowNs;
       }
 
       while (nowNs >= nextDeadlineNs) {
         let samples = this.silenceSamples;
-        if (this.trackPlaying && this.pcmFrameQueue.length > 0) {
-          samples = this.pcmFrameQueue.shift();
-          this.framesConsumed++;
-          this.maybeResumeStdout();
+        if (this.trackPlaying) {
+          if (this.pcmFrameQueue.length > 0) {
+            samples = this.pcmFrameQueue.shift();
+            this.framesConsumed++;
+            this.maybeResumeStdout();
+          } else if (!this.streamEof && !this.isSeeking) {
+            this.underrunFrames++;
+          }
         }
         this.feedAudioSource(samples);
         this.pacedFrames++;
@@ -534,8 +518,8 @@ export class AudioPipeline {
     if (
       this.stdoutPaused &&
       this.trackPlaying &&
-      this.ffmpegProc?.stdout &&
-      this.pcmFrameQueue.length <= LOW_WATER_PCM_FRAMES
+      this.pcmFrameQueue.length <= LOW_WATER_PCM_FRAMES &&
+      this.ffmpegProc?.stdout
     ) {
       this.stdoutPaused = false;
       this.ffmpegProc.stdout.resume();
@@ -545,7 +529,7 @@ export class AudioPipeline {
   feedAudioSource(int16Samples) {
     if (!this.audioSource) return;
 
-    if (this.pendingCaptureOps > 14) {
+    if (this.pendingCaptureOps > 25) {
       this.droppedFrames++;
       this.audioSource.clearQueue();
       this.pendingCaptureOps = 0;
@@ -562,7 +546,8 @@ export class AudioPipeline {
       });
   }
 
-  async loadAndPlay(videoId, expectedDurationSec = 0) {
+  async loadAndPlay(videoId, expectedDurationSec = 0, { seekSec = 0, autoplay = true } = {}) {
+    const startMs = Date.now();
     const generation = ++this.loadGeneration;
     this.killFfmpegProcess();
     this.cleanupActiveRelay();
@@ -574,16 +559,15 @@ export class AudioPipeline {
     this.currentStreamUrl = null;
     this.currentInstance = null;
     this.trackDurationSec = Number(expectedDurationSec || 0);
-    this.baseOffsetSec = 0;
+    this.baseOffsetSec = Math.max(0, Number(seekSec) || 0);
     this.framesConsumed = 0;
     this.streamEof = false;
     this.trackPlaying = false;
+    this.isSeeking = false;
     this.endedReportedForGeneration = -1;
-    this.lastProgressReportMs = 0;
+    this.durationReportedForGeneration = -1;
 
-    if (!this.ffmpegBin) {
-      this.ffmpegBin = resolveFfmpegBinary();
-    }
+    if (!this.ffmpegBin) this.ffmpegBin = resolveFfmpegBinary();
     if (!this.ffmpegBin) {
       throw new Error(
         `FFmpeg binary not found (${config.ffmpegPath}). Install FFmpeg or set FFMPEG_PATH.`,
@@ -593,7 +577,7 @@ export class AudioPipeline {
     const triedInstances = new Set();
     let lastErr = null;
 
-    while (generation === this.loadGeneration && triedInstances.size < 4) {
+    while (generation === this.loadGeneration && triedInstances.size < 3) {
       let resolved;
       try {
         resolved = await getAudioStream(videoId, { skipInstances: triedInstances });
@@ -602,33 +586,40 @@ export class AudioPipeline {
         break;
       }
 
-      if (generation !== this.loadGeneration) {
-        return { aborted: true };
-      }
-
-      if (resolved.duration > 0) {
-        this.trackDurationSec = resolved.duration;
-      }
+      if (generation !== this.loadGeneration) return { aborted: true };
+      if (resolved.duration > 0) this.trackDurationSec = resolved.duration;
 
       this.currentStreamUrl = resolved.url;
       this.currentInstance = resolved.instance;
-      this.captureBackend = `piped:${resolved.instance}`;
+      this.captureBackend = `server:${resolved.instance}`;
+      this.setRelayStatus({
+        mode: 'server',
+        label: resolved.instance.replace(/^https?:\/\//, ''),
+        clientId: null,
+        memberName: null,
+      });
 
       console.log(
-        `[AudioPipeline] Resolved ${videoId} via ${resolved.instance} (${resolved.mimeType}, ${Math.round(resolved.bitrate / 1000)}kbps, dur=${this.trackDurationSec || '?'}s)`,
+        `[AudioPipeline:${this.roomPin}] Resolved ${videoId} (gen=${generation}) via ${resolved.instance} in ${Date.now() - startMs}ms`,
       );
 
       try {
-        await this.spawnStreamFfmpeg(resolved.url, 0, generation);
-        if (generation !== this.loadGeneration) {
-          return { aborted: true };
+        await this.spawnStreamFfmpeg(resolved.url, this.baseOffsetSec, generation, {
+          waitForPrebuffer: true,
+        });
+        if (generation !== this.loadGeneration) return { aborted: true };
+        this.trackPlaying = autoplay;
+        if (autoplay) {
+          this.maybeResumeStdout();
+        } else if (this.ffmpegProc?.stdout) {
+          this.stdoutPaused = true;
+          this.ffmpegProc.stdout.pause();
         }
-        this.trackPlaying = true;
-        this.maybeResumeStdout();
         this.startTrackWatcher(generation);
         return {
           aborted: false,
           videoId,
+          generation,
           duration: this.trackDurationSec,
         };
       } catch (err) {
@@ -637,44 +628,46 @@ export class AudioPipeline {
         this.currentStreamUrl = null;
         this.currentInstance = null;
         console.warn(
-          `[AudioPipeline] FFmpeg failed opening stream from ${resolved.instance} (${err.message}); trying next instance...`,
+          `[AudioPipeline:${this.roomPin}] FFmpeg failed from ${resolved.instance} (${err.message}); retrying...`,
         );
       }
     }
 
-    if (generation !== this.loadGeneration) {
-      return { aborted: true };
-    }
+    if (generation !== this.loadGeneration) return { aborted: true };
 
-    // Fallback: ask an authenticated listener browser (residential IP) to fetch & stream chunks
     if (typeof this.onRelayNeeded === 'function') {
       try {
-        return await this.loadViaClientRelay(videoId, generation, lastErr);
+        return await this.loadViaClientRelay(videoId, generation, lastErr, {
+          seekSec: this.baseOffsetSec,
+          autoplay,
+        });
       } catch (relayErr) {
         lastErr = relayErr;
       }
     }
 
-    if (generation !== this.loadGeneration) {
-      return { aborted: true };
-    }
+    if (generation !== this.loadGeneration) return { aborted: true };
 
     this.trackPlaying = false;
     this.currentStreamUrl = null;
     this.currentInstance = null;
+    this.setRelayStatus({ mode: 'idle', label: 'Unavailable', clientId: null, memberName: null });
     throw lastErr || new Error(`Unable to stream ${videoId}`);
   }
 
-  async loadViaClientRelay(videoId, generation, serverErr) {
-    if (generation !== this.loadGeneration) {
-      return { aborted: true };
-    }
+  async loadViaClientRelay(
+    videoId,
+    generation,
+    serverErr,
+    { seekSec = 0, autoplay = true } = {},
+  ) {
+    if (generation !== this.loadGeneration) return { aborted: true };
 
     this.currentVideoId = videoId;
     this.cleanupActiveRelay();
     const relayId = crypto.randomUUID();
     const token = crypto.randomBytes(24).toString('hex');
-    const tmpPath = path.join(os.tmpdir(), `syncwave-relay-${relayId}.audio`);
+    const tmpPath = path.join(os.tmpdir(), `syncwave-relay-${this.roomPin}-${relayId}.audio`);
 
     const session = {
       relayId,
@@ -689,6 +682,8 @@ export class AudioPipeline {
       started: false,
       durationSec: 0,
       sourceLabel: 'browser-relay',
+      memberName: null,
+      clientId: null,
       writeQueue: Promise.resolve(),
       waiters: new Set(),
       firstChunkResolve: null,
@@ -733,52 +728,67 @@ export class AudioPipeline {
         );
       }
 
+      session.memberName = dispatch.listenerName || 'Listener';
+      session.clientId = dispatch.clientId || null;
+      this.setRelayStatus({
+        mode: dispatch.failover ? 'failover' : 'browser',
+        label: `Relay via ${session.memberName}`,
+        clientId: session.clientId,
+        memberName: session.memberName,
+      });
+
       console.log(
-        `[AudioPipeline] Waiting for browser audio relay ${relayId} (${videoId}) via listener ${dispatch.listenerName || dispatch.socketId}`,
+        `[AudioPipeline:${this.roomPin}] Awaiting relay ${relayId} (${videoId}, gen=${generation}) from ${session.memberName}`,
       );
       await firstChunkPromise;
     } catch (err) {
       if (relayTimer) clearTimeout(relayTimer);
-      if (this.activeRelay === session) {
-        this.cleanupActiveRelay();
-      }
-      if (generation !== this.loadGeneration) {
-        return { aborted: true };
-      }
+      if (this.activeRelay === session) this.cleanupActiveRelay();
+      if (generation !== this.loadGeneration) return { aborted: true };
       throw err;
     }
 
     if (relayTimer) clearTimeout(relayTimer);
-    if (generation !== this.loadGeneration || session.aborted) {
-      return { aborted: true };
-    }
+    if (generation !== this.loadGeneration || session.aborted) return { aborted: true };
 
-    if (session.durationSec > 0) {
-      this.trackDurationSec = session.durationSec;
-    }
+    if (session.durationSec > 0) this.trackDurationSec = session.durationSec;
     this.currentStreamUrl = session.tmpPath;
     this.currentInstance = session.sourceLabel;
     this.captureBackend = session.sourceLabel;
 
-    console.log(
-      `[AudioPipeline] Streaming relayed audio ${videoId} via ${session.sourceLabel} (dur=${this.trackDurationSec || '?'}s)`,
-    );
-
-    await this.spawnStreamFfmpeg('pipe:0', 0, generation, {
-      waitForFirstFrame: true,
+    await this.spawnStreamFfmpeg('pipe:0', seekSec, generation, {
+      waitForPrebuffer: true,
       relaySession: session,
     });
-    if (generation !== this.loadGeneration) {
-      return { aborted: true };
+    if (generation !== this.loadGeneration) return { aborted: true };
+
+    this.trackPlaying = autoplay;
+    if (autoplay) {
+      this.maybeResumeStdout();
+    } else if (this.ffmpegProc?.stdout) {
+      this.stdoutPaused = true;
+      this.ffmpegProc.stdout.pause();
     }
-    this.trackPlaying = true;
-    this.maybeResumeStdout();
     this.startTrackWatcher(generation);
     return {
       aborted: false,
       videoId,
+      generation,
       duration: this.trackDurationSec,
     };
+  }
+
+  updateRelayTargetMember({ clientId, memberName, failover = false }) {
+    if (this.activeRelay && !this.activeRelay.aborted) {
+      this.activeRelay.clientId = clientId || null;
+      this.activeRelay.memberName = memberName || 'Listener';
+    }
+    this.setRelayStatus({
+      mode: failover ? 'failover' : 'browser',
+      label: `Relay via ${memberName || 'Listener'}`,
+      clientId: clientId || null,
+      memberName: memberName || 'Listener',
+    });
   }
 
   async handleRelayChunk({ relayId, token, seq, done, buffer, durationSec, instance } = {}) {
@@ -809,7 +819,7 @@ export class AudioPipeline {
       }
       const chunkBuf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
       if (session.writtenBytes + chunkBuf.length > MAX_RELAY_BYTES) {
-        return { ok: false, status: 413, error: 'Relayed audio exceeds 64MB track limit' };
+        return { ok: false, status: 413, error: 'Relayed audio exceeds 64MB limit' };
       }
       if (seq === 0 && chunkBuf.length === 0) {
         return { ok: false, status: 400, error: 'Initial relay chunk cannot be empty' };
@@ -822,6 +832,9 @@ export class AudioPipeline {
       session.expectedSeq++;
       if (Number(durationSec) > 0 && !session.durationSec) {
         session.durationSec = Number(durationSec);
+        if (this.trackDurationSec <= 0) {
+          this.trackDurationSec = session.durationSec;
+        }
       }
       if (instance && typeof instance === 'string') {
         session.sourceLabel = `relay:${instance}`;
@@ -862,6 +875,26 @@ export class AudioPipeline {
       reject(new Error(reason || 'Browser audio relay failed'));
     }
     return true;
+  }
+
+  async waitForRelayComplete(session, timeoutMs = 4500) {
+    if (!session || session.uploadComplete || session.aborted) return session?.uploadComplete;
+    const deadline = Date.now() + timeoutMs;
+    while (!session.uploadComplete && !session.aborted && Date.now() < deadline) {
+      await new Promise((res) => {
+        const timer = setTimeout(() => {
+          session.waiters.delete(wake);
+          res();
+        }, 120);
+        const wake = () => {
+          clearTimeout(timer);
+          session.waiters.delete(wake);
+          res();
+        };
+        session.waiters.add(wake);
+      });
+    }
+    return session.uploadComplete && !session.aborted;
   }
 
   startRelayPump(session, proc) {
@@ -927,7 +960,7 @@ export class AudioPipeline {
         }
       } catch (err) {
         if (!pumpClosed && !session.aborted) {
-          console.warn('[AudioPipeline] Relay pump error:', err?.message || err);
+          console.warn(`[AudioPipeline:${this.roomPin}] Relay pump warn:`, err?.message || err);
         }
       } finally {
         await fh?.close().catch(() => {});
@@ -939,7 +972,7 @@ export class AudioPipeline {
     streamUrl,
     seekSec,
     generation,
-    { waitForFirstFrame = true, relaySession = null } = {},
+    { waitForPrebuffer = true, relaySession = null, isSeek = false } = {},
   ) {
     this.killFfmpegProcess();
     this.pcmRemainder = Buffer.alloc(0);
@@ -969,6 +1002,14 @@ export class AudioPipeline {
             '2',
           ]
         : []),
+      '-fflags',
+      'nobuffer',
+      '-flags',
+      'low_delay',
+      '-probesize',
+      '32',
+      '-analyzeduration',
+      '0',
       ...(!isPipe && seekSec > 0 ? ['-ss', Number(seekSec).toFixed(2)] : []),
       '-i',
       isPipe ? 'pipe:0' : streamUrl,
@@ -986,7 +1027,7 @@ export class AudioPipeline {
     ];
 
     console.log(
-      `[AudioPipeline] Spawning FFmpeg for ${this.currentVideoId} (seek=${seekSec.toFixed(1)}s, instance=${this.currentInstance || 'direct'}, input=${isPipe ? 'pipe' : isHttp ? 'http' : 'file'})`,
+      `[AudioPipeline:${this.roomPin}] Spawning FFmpeg ${this.currentVideoId} (gen=${generation}, seek=${seekSec.toFixed(2)}s, input=${isPipe ? 'pipe' : isHttp ? 'http' : 'file'})`,
     );
 
     const proc = spawn(this.ffmpegBin, args, {
@@ -1001,18 +1042,23 @@ export class AudioPipeline {
       }
     }
 
-    let firstFrameResolved = !waitForFirstFrame;
+    const requiredFrames = waitForPrebuffer ? PREBUFFER_PCM_FRAMES : 1;
+    let firstFrameResolved = !waitForPrebuffer;
     let firstFrameTimer = null;
     let resolveReady;
     let rejectReady;
-    const readyPromise = waitForFirstFrame
+    const readyPromise = waitForPrebuffer
       ? new Promise((resolve, reject) => {
           resolveReady = resolve;
           rejectReady = reject;
           firstFrameTimer = setTimeout(() => {
             if (!firstFrameResolved) {
               firstFrameResolved = true;
-              reject(new Error('FFmpeg timed out waiting for first audio frame'));
+              if (this.pcmFrameQueue.length > 0) {
+                resolve();
+              } else {
+                reject(new Error('FFmpeg timed out waiting for audio prebuffer'));
+              }
             }
           }, 12000);
         })
@@ -1053,14 +1099,14 @@ export class AudioPipeline {
         if (!this.nonZeroAudioDetected && peak > 8) {
           this.nonZeroAudioDetected = true;
           this.maxPeakSample = peak;
-          const dbfs = (20 * Math.log10(peak / 32768)).toFixed(1);
-          console.log(
-            `[AudioPipeline] Live non-zero PCM flowing (${this.currentVideoId})! peak=${peak}/32767 (${dbfs} dBFS)`,
-          );
+        } else if (peak > this.maxPeakSample) {
+          this.maxPeakSample = peak;
         }
 
         this.pcmFrameQueue.push(aligned);
-        finishReady(null);
+        if (this.pcmFrameQueue.length >= requiredFrames) {
+          finishReady(null);
+        }
       }
 
       this.pcmRemainder =
@@ -1068,7 +1114,8 @@ export class AudioPipeline {
 
       if (
         !this.stdoutPaused &&
-        (this.pcmFrameQueue.length >= HIGH_WATER_PCM_FRAMES || !this.trackPlaying)
+        (this.pcmFrameQueue.length >= HIGH_WATER_PCM_FRAMES ||
+          (!this.trackPlaying && firstFrameResolved))
       ) {
         this.stdoutPaused = true;
         proc.stdout.pause();
@@ -1085,12 +1132,12 @@ export class AudioPipeline {
       for (const line of lines) {
         stderrLines.push(line);
         if (stderrLines.length > 10) stderrLines.shift();
-        console.error(`[FFmpeg stderr] ${line}`);
+        console.error(`[FFmpeg:${this.roomPin}] ${line}`);
       }
     });
 
     proc.on('error', (err) => {
-      console.error(`[AudioPipeline] Failed to spawn FFmpeg:`, err.message);
+      console.error(`[AudioPipeline:${this.roomPin}] Failed to spawn FFmpeg:`, err.message);
       finishReady(err);
     });
 
@@ -1107,7 +1154,7 @@ export class AudioPipeline {
         return;
       }
 
-      if (this.totalFrames === 0 && (code !== 0 || waitForFirstFrame)) {
+      if (this.totalFrames === 0 && (code !== 0 || waitForPrebuffer || isSeek)) {
         const reason =
           stderrLines.slice(-2).join(' | ') ||
           `Stream returned zero audio frames (code=${code}, signal=${signal})`;
@@ -1116,20 +1163,18 @@ export class AudioPipeline {
       }
 
       if (code === 0 || signal === null) {
-        // Flush any trailing partial (<10ms) tail cleanly and mark EOF
         this.streamEof = true;
         finishReady(null);
         return;
       }
 
-      // Unexpected mid-stream HTTP drop: attempt transparent seek resume
       const resumeAt = this.getCurrentTimeSec();
       console.warn(
-        `[AudioPipeline] FFmpeg exited mid-stream (code=${code}, signal=${signal}) at ${resumeAt.toFixed(1)}s. Attempting stream recovery...`,
+        `[AudioPipeline:${this.roomPin}] FFmpeg exited mid-stream (code=${code}) at ${resumeAt.toFixed(1)}s. Recovering...`,
       );
       if (this.trackPlaying && this.currentVideoId) {
         this.recoverStreamAt(resumeAt, generation).catch((err) => {
-          console.error('[AudioPipeline] Stream recovery failed:', err?.message || err);
+          console.error(`[AudioPipeline:${this.roomPin}] Recovery failed:`, err?.message || err);
           this.streamEof = true;
         });
       }
@@ -1144,8 +1189,8 @@ export class AudioPipeline {
       this.baseOffsetSec = positionSec;
       this.framesConsumed = 0;
       const relayOpts = this.activeRelay.uploadComplete
-        ? { waitForFirstFrame: false }
-        : { waitForFirstFrame: false, relaySession: this.activeRelay };
+        ? { waitForPrebuffer: false }
+        : { waitForPrebuffer: false, relaySession: this.activeRelay };
       const input = this.activeRelay.uploadComplete ? this.activeRelay.tmpPath : 'pipe:0';
       await this.spawnStreamFfmpeg(input, positionSec, generation, relayOpts);
       return;
@@ -1157,7 +1202,7 @@ export class AudioPipeline {
     this.baseOffsetSec = positionSec;
     this.framesConsumed = 0;
     await this.spawnStreamFfmpeg(resolved.url, positionSec, generation, {
-      waitForFirstFrame: false,
+      waitForPrebuffer: false,
     });
   }
 
@@ -1170,34 +1215,34 @@ export class AudioPipeline {
         return;
       }
 
-      const currentTime = this.getCurrentTimeSec();
-
-      // Track completed: FFmpeg reached stream EOF and pacer finished draining queued PCM
-      if (this.streamEof && this.pcmFrameQueue.length === 0) {
+      // Guard: never skip track while seeking or before any audio frame has been decoded
+      if (
+        !this.isSeeking &&
+        this.streamEof &&
+        this.totalFrames > 0 &&
+        this.pcmFrameQueue.length === 0
+      ) {
         if (this.endedReportedForGeneration !== generation) {
           const finishedVideoId = this.currentVideoId;
           this.endedReportedForGeneration = generation;
           this.trackPlaying = false;
           this.stopTrackWatcher();
           console.log(
-            `[AudioPipeline] Track finished (${finishedVideoId} at ${currentTime.toFixed(1)}s / ${this.trackDurationSec || '?'}s)`,
+            `[AudioPipeline:${this.roomPin}] Track finished (${finishedVideoId} at ${this.getCurrentTimeSec().toFixed(1)}s / ${this.trackDurationSec || '?'}s)`,
           );
-          this.onTrackEnded(finishedVideoId);
+          this.onTrackEnded(finishedVideoId, generation);
         }
         return;
       }
 
-      // Report live playback progress every 2s while playing
-      const now = Date.now();
-      if (this.trackPlaying && now - this.lastProgressReportMs >= 2000) {
-        this.lastProgressReportMs = now;
-        this.onPlaybackProgress({
-          currentTime,
-          duration: this.trackDurationSec,
-          paused: !this.trackPlaying,
-        });
+      if (
+        this.trackDurationSec > 0 &&
+        this.durationReportedForGeneration !== generation
+      ) {
+        this.durationReportedForGeneration = generation;
+        this.onTrackDuration(this.currentVideoId, this.trackDurationSec, generation);
       }
-    }, 500);
+    }, 300);
   }
 
   stopTrackWatcher() {
@@ -1210,7 +1255,10 @@ export class AudioPipeline {
   async play() {
     if (!this.currentVideoId) return false;
     if (!this.currentStreamUrl) {
-      await this.loadAndPlay(this.currentVideoId, this.trackDurationSec);
+      await this.loadAndPlay(this.currentVideoId, this.trackDurationSec, {
+        seekSec: this.baseOffsetSec,
+        autoplay: true,
+      });
       return true;
     }
     this.trackPlaying = true;
@@ -1218,7 +1266,7 @@ export class AudioPipeline {
       this.stdoutPaused = false;
       this.ffmpegProc.stdout?.resume();
     } else if (!this.streamEof) {
-      await this.seekTo(this.getCurrentTimeSec());
+      await this.seekTo(this.getCurrentTimeSec(), { keepPaused: false });
     }
     return true;
   }
@@ -1233,12 +1281,19 @@ export class AudioPipeline {
     return true;
   }
 
-  async seekTo(seconds) {
-    if (!this.currentVideoId) return false;
-    const pos = Math.max(0, Number(seconds) || 0);
-    const generation = this.loadGeneration;
-    const wasPlaying = this.trackPlaying;
+  async seekTo(seconds, { keepPaused } = {}) {
+    if (!this.currentVideoId) return { ok: false, positionSec: 0 };
+    const requested = Math.max(0, Number(seconds) || 0);
+    const safeCeiling =
+      this.trackDurationSec > 3 ? this.trackDurationSec - 1.5 : requested;
+    const pos = Math.max(0, Math.min(requested, safeCeiling));
 
+    const generation = ++this.loadGeneration;
+    const shouldPlay =
+      typeof keepPaused === 'boolean' ? !keepPaused : this.trackPlaying;
+
+    this.isSeeking = true;
+    this.trackPlaying = false;
     this.killFfmpegProcess();
     this.pcmRemainder = Buffer.alloc(0);
     this.pcmFrameQueue = [];
@@ -1246,45 +1301,87 @@ export class AudioPipeline {
     this.baseOffsetSec = pos;
     this.framesConsumed = 0;
     this.streamEof = false;
-    this.lastProgressReportMs = 0;
+    this.endedReportedForGeneration = -1;
 
-    if (this.activeRelay && !this.activeRelay.aborted) {
-      const relayOpts = this.activeRelay.uploadComplete
-        ? { waitForFirstFrame: true }
-        : { waitForFirstFrame: true, relaySession: this.activeRelay };
-      const input = this.activeRelay.uploadComplete ? this.activeRelay.tmpPath : 'pipe:0';
-      await this.spawnStreamFfmpeg(input, pos, generation, relayOpts);
-    } else {
-      let streamUrl = this.currentStreamUrl;
-      if (!streamUrl) {
-        const resolved = await getAudioStream(this.currentVideoId);
-        if (generation !== this.loadGeneration) return false;
-        streamUrl = resolved.url;
-        this.currentStreamUrl = streamUrl;
-        this.currentInstance = resolved.instance;
+    try {
+      if (this.activeRelay && !this.activeRelay.aborted) {
+        this.activeRelay.generation = generation;
+        if (!this.activeRelay.uploadComplete) {
+          await this.waitForRelayComplete(this.activeRelay, 4500);
+        }
+        if (generation !== this.loadGeneration || this.activeRelay.aborted) {
+          return { aborted: true };
+        }
+        const opts = this.activeRelay.uploadComplete
+          ? { waitForPrebuffer: true, isSeek: true }
+          : { waitForPrebuffer: true, isSeek: true, relaySession: this.activeRelay };
+        const input = this.activeRelay.uploadComplete ? this.activeRelay.tmpPath : 'pipe:0';
+        await this.spawnStreamFfmpeg(input, pos, generation, opts);
+      } else {
+        let streamUrl = this.currentStreamUrl;
+        if (!streamUrl) {
+          try {
+            const resolved = await getAudioStream(this.currentVideoId);
+            if (generation !== this.loadGeneration) return { aborted: true };
+            streamUrl = resolved.url;
+            this.currentStreamUrl = streamUrl;
+            this.currentInstance = resolved.instance;
+          } catch (serverErr) {
+            if (typeof this.onRelayNeeded === 'function') {
+              const relayRes = await this.loadViaClientRelay(this.currentVideoId, generation, serverErr, {
+                seekSec: pos,
+                autoplay: shouldPlay,
+              });
+              this.isSeeking = false;
+              return { ...relayRes, positionSec: this.baseOffsetSec };
+            }
+            throw serverErr;
+          }
+        }
+
+        try {
+          await this.spawnStreamFfmpeg(streamUrl, pos, generation, {
+            waitForPrebuffer: true,
+            isSeek: true,
+          });
+        } catch (err) {
+          // Stream URL expired or doesn't support offset cleanly; re-resolve or relay
+          try {
+            const refreshed = await getAudioStream(this.currentVideoId);
+            if (generation !== this.loadGeneration) return { aborted: true };
+            this.currentStreamUrl = refreshed.url;
+            this.currentInstance = refreshed.instance;
+            await this.spawnStreamFfmpeg(refreshed.url, pos, generation, {
+              waitForPrebuffer: true,
+              isSeek: true,
+            });
+          } catch (retryErr) {
+            if (typeof this.onRelayNeeded === 'function') {
+              const relayRes = await this.loadViaClientRelay(this.currentVideoId, generation, retryErr || err, {
+                seekSec: pos,
+                autoplay: shouldPlay,
+              });
+              this.isSeeking = false;
+              return { ...relayRes, positionSec: this.baseOffsetSec };
+            }
+            throw retryErr;
+          }
+        }
       }
 
-      try {
-        await this.spawnStreamFfmpeg(streamUrl, pos, generation, { waitForFirstFrame: true });
-      } catch {
-        // Cached stream URL may have expired; re-resolve and retry seek once
-        const refreshed = await getAudioStream(this.currentVideoId);
-        if (generation !== this.loadGeneration) return false;
-        this.currentStreamUrl = refreshed.url;
-        this.currentInstance = refreshed.instance;
-        await this.spawnStreamFfmpeg(refreshed.url, pos, generation, { waitForFirstFrame: true });
+      if (generation !== this.loadGeneration) return { aborted: true };
+      this.trackPlaying = shouldPlay;
+      if (shouldPlay) {
+        this.maybeResumeStdout();
+      } else if (this.ffmpegProc?.stdout) {
+        this.stdoutPaused = true;
+        this.ffmpegProc.stdout.pause();
       }
+      this.startTrackWatcher(generation);
+      return { ok: true, aborted: false, positionSec: pos, generation };
+    } finally {
+      this.isSeeking = false;
     }
-
-    if (generation !== this.loadGeneration) return false;
-    this.trackPlaying = wasPlaying;
-    if (wasPlaying) {
-      this.maybeResumeStdout();
-    } else if (this.ffmpegProc?.stdout) {
-      this.stdoutPaused = true;
-      this.ffmpegProc.stdout.pause();
-    }
-    return true;
   }
 
   killFfmpegProcess() {
@@ -1293,21 +1390,33 @@ export class AudioPipeline {
       this.ffmpegProc = null;
       this.stdoutPaused = false;
       try {
+        oldProc.stdout?.removeAllListeners('data');
         oldProc.stdin?.destroy();
       } catch {
-        // Ignore already-closed stdin errors
+        // Ignore cleanup errors
       }
       try {
         oldProc.kill('SIGTERM');
       } catch {
-        // Ignore already-exited process errors
+        // Ignore already-exited errors
       }
+      const forceTimer = setTimeout(() => {
+        try {
+          if (oldProc.exitCode === null && oldProc.signalCode === null) {
+            oldProc.kill('SIGKILL');
+          }
+        } catch {
+          // Ignore
+        }
+      }, 600);
+      forceTimer.unref?.();
     }
   }
 
   async stopTrack() {
     this.loadGeneration++;
     this.trackPlaying = false;
+    this.isSeeking = false;
     this.streamEof = false;
     this.currentVideoId = null;
     this.currentStreamUrl = null;
@@ -1321,10 +1430,13 @@ export class AudioPipeline {
     this.pcmRemainder = Buffer.alloc(0);
     this.pcmFrameQueue = [];
     this.audioSource?.clearQueue();
+    this.setRelayStatus({ mode: 'idle', label: 'Idle', clientId: null, memberName: null });
   }
 
-  async cleanupLiveKit() {
-    await this.stopTrack();
+  async cleanupLiveKit({ keepTrackState = false } = {}) {
+    if (!keepTrackState) {
+      await this.stopTrack();
+    }
     this.stopPacerLoop();
     this.connected = false;
     if (this.audioTrack) {

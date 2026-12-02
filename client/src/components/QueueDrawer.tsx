@@ -1,7 +1,23 @@
 'use client';
 
-import { X, ListMusic, Disc3, Trash2, Users, History, Play, Plus } from 'lucide-react';
-import type { RoomListener, Track } from '@/lib/types';
+import { useState } from 'react';
+import {
+  X,
+  ListMusic,
+  Disc3,
+  Trash2,
+  Users,
+  History,
+  Play,
+  Plus,
+  GripVertical,
+  ArrowUp,
+  ArrowDown,
+  Smartphone,
+  Laptop,
+  Crown,
+} from 'lucide-react';
+import type { RoomMember, Track } from '@/lib/types';
 
 export type DrawerTab = 'queue' | 'history';
 
@@ -13,9 +29,11 @@ interface QueueDrawerProps {
   currentTrack: Track | null;
   queue: Track[];
   historyTracks: Track[];
-  listeners?: RoomListener[];
+  members: RoomMember[];
   listenerCount: number;
+  controlsLockedForMe: boolean;
   onRemoveFromQueue: (queueItemId: string) => void;
+  onReorderQueue: (fromIndex: number, toIndex: number) => void;
   onAddToQueue: (track: Track) => void;
   onPlayNow: (track: Track) => void;
   onClearHistory: () => void;
@@ -36,156 +54,216 @@ export function QueueDrawer({
   currentTrack,
   queue,
   historyTracks,
-  listeners,
+  members,
   listenerCount,
+  controlsLockedForMe,
   onRemoveFromQueue,
+  onReorderQueue,
   onAddToQueue,
   onPlayNow,
   onClearHistory,
 }: QueueDrawerProps) {
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [overIndex, setOverIndex] = useState<number | null>(null);
+
   if (!open) return null;
 
+  const handleDrop = (targetIdx: number) => {
+    if (dragIndex !== null && dragIndex !== targetIdx && !controlsLockedForMe) {
+      onReorderQueue(dragIndex, targetIdx);
+    }
+    setDragIndex(null);
+    setOverIndex(null);
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-stretch sm:justify-end">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Queue and Listeners"
+      className="fixed inset-0 z-50 flex items-end justify-center sm:items-stretch sm:justify-end"
+    >
       <div
-        className="fixed inset-0 bg-black/65 backdrop-blur-sm animate-fade-in"
+        className="fixed inset-0 bg-black/70 backdrop-blur-sm"
         onClick={onClose}
         aria-hidden="true"
       />
 
-      <aside className="relative z-10 flex max-h-[85dvh] w-full flex-col rounded-t-3xl border-t border-white/10 bg-zinc-950 p-5 shadow-2xl sm:h-full sm:max-h-none sm:max-w-md sm:rounded-none sm:border-l sm:border-t-0 animate-slide-in-right">
-        {/* Mobile drag handle indicator */}
-        <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-zinc-800 sm:hidden" />
+      <aside className="surface-glass animate-drawer-mobile sm:animate-drawer-desktop relative z-10 flex max-h-[85dvh] w-full flex-col rounded-t-[20px] p-5 sm:h-full sm:max-h-none sm:max-w-md sm:rounded-none sm:border-y-0 sm:border-r-0">
+        <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/15 sm:hidden" />
 
-        <div className="mb-4 flex items-center justify-between border-b border-white/10 pb-3.5">
-          <div className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-zinc-900/90 p-1">
+        {/* Drawer Tab Switcher */}
+        <div className="mb-4 flex items-center justify-between border-b border-white/[0.08] pb-3">
+          <div className="flex items-center gap-4">
             <button
               type="button"
               onClick={() => onChangeTab('queue')}
-              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                activeTab === 'queue'
-                  ? 'bg-emerald-500 text-zinc-950'
-                  : 'text-zinc-300 hover:text-white'
+              className={`relative flex items-center gap-1.5 pb-1 text-xs font-medium transition-colors ${
+                activeTab === 'queue' ? 'text-[#F4F4F5]' : 'text-[#71717A] hover:text-[#A1A1AA]'
               }`}
             >
-              <ListMusic className="h-3.5 w-3.5" />
+              <ListMusic className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>Queue</span>
-              <span
-                className={`rounded-full px-1.5 py-0.2 text-[10px] font-bold ${
-                  activeTab === 'queue'
-                    ? 'bg-zinc-950/20 text-zinc-950'
-                    : 'bg-white/10 text-zinc-300'
-                }`}
-              >
+              <span className="font-mono text-[11px] tabular-nums text-[#A1A1AA]">
                 {queue.length}
               </span>
+              {activeTab === 'queue' && (
+                <span className="absolute inset-x-0 -bottom-[13px] h-[2px] bg-[#2EB88A]" />
+              )}
             </button>
+
             <button
               type="button"
               onClick={() => onChangeTab('history')}
-              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              className={`relative flex items-center gap-1.5 pb-1 text-xs font-medium transition-colors ${
                 activeTab === 'history'
-                  ? 'bg-emerald-500 text-zinc-950'
-                  : 'text-zinc-300 hover:text-white'
+                  ? 'text-[#F4F4F5]'
+                  : 'text-[#71717A] hover:text-[#A1A1AA]'
               }`}
             >
-              <History className="h-3.5 w-3.5" />
+              <History className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>History</span>
-              <span
-                className={`rounded-full px-1.5 py-0.2 text-[10px] font-bold ${
-                  activeTab === 'history'
-                    ? 'bg-zinc-950/20 text-zinc-950'
-                    : 'bg-white/10 text-zinc-300'
-                }`}
-              >
+              <span className="font-mono text-[11px] tabular-nums text-[#A1A1AA]">
                 {historyTracks.length}
               </span>
+              {activeTab === 'history' && (
+                <span className="absolute inset-x-0 -bottom-[13px] h-[2px] bg-[#2EB88A]" />
+              )}
             </button>
           </div>
+
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close queue drawer"
-            className="rounded-xl p-1.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-white"
+            aria-label="Close panel"
+            className="rounded-[8px] p-1.5 text-[#A1A1AA] transition-colors hover:bg-white/[0.08] hover:text-[#F4F4F5]"
           >
-            <X className="h-5 w-5" />
+            <X className="h-4 w-4" strokeWidth={1.5} />
           </button>
         </div>
 
         <div className="flex-1 space-y-6 overflow-y-auto pr-1">
           {activeTab === 'queue' ? (
             <>
-              {/* Now Playing */}
               <div>
-                <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                <p className="mb-2 text-[11px] font-medium uppercase tracking-[0.06em] text-[#71717A]">
                   Now Playing
                 </p>
                 {currentTrack ? (
-                  <div className="flex items-center gap-3 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-3">
+                  <div className="flex items-center gap-3 rounded-[12px] border border-[#2EB88A]/30 bg-[#2EB88A]/[0.08] p-2.5">
                     <img
                       src={currentTrack.artwork}
                       alt={currentTrack.title}
-                      className="h-12 w-12 shrink-0 rounded-xl object-cover shadow"
+                      className="h-11 w-11 shrink-0 rounded-[8px] object-cover"
                     />
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-semibold text-white">
+                      <p className="truncate text-sm font-medium text-[#F4F4F5]">
                         {currentTrack.title}
                       </p>
-                      <p className="truncate text-xs text-emerald-300/85">
+                      <p className="truncate text-xs text-[#A1A1AA]">
                         {currentTrack.artist}
-                        {currentTrack.addedBy ? ` • ${currentTrack.addedBy}` : ''}
+                        {currentTrack.addedBy ? ` · ${currentTrack.addedBy}` : ''}
                       </p>
                     </div>
                   </div>
                 ) : (
-                  <div className="flex items-center gap-2.5 rounded-2xl border border-white/10 bg-zinc-900/40 p-3 text-xs text-zinc-500">
-                    <Disc3 className="h-4 w-4" />
+                  <div className="surface-subtle flex items-center gap-2.5 rounded-[12px] p-3 text-xs text-[#71717A]">
+                    <Disc3 className="h-4 w-4" strokeWidth={1.5} />
                     No active track
                   </div>
                 )}
               </div>
 
-              {/* Up Next */}
               <div>
-                <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                <p className="mb-2 text-[11px] font-medium uppercase tracking-[0.06em] text-[#71717A]">
                   Up Next ({queue.length})
                 </p>
                 {queue.length === 0 ? (
-                  <div className="rounded-2xl border border-dashed border-zinc-800 px-4 py-8 text-center text-xs text-zinc-500">
-                    Queue is empty. Tap + on any track to queue it up.
+                  <div className="rounded-[12px] border border-dashed border-white/[0.08] px-4 py-8 text-center text-xs text-[#71717A]">
+                    Queue is empty. Add tracks using + from the catalog.
                   </div>
                 ) : (
-                  <ul className="space-y-2">
+                  <ul className="space-y-1.5">
                     {queue.map((item, idx) => (
                       <li
                         key={item.queueItemId || `${item.videoId}-${idx}`}
-                        className="group flex items-center gap-3 rounded-2xl border border-white/8 bg-zinc-900/55 p-2.5 transition hover:border-white/15"
+                        draggable={!controlsLockedForMe}
+                        onDragStart={() => setDragIndex(idx)}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          if (overIndex !== idx) setOverIndex(idx);
+                        }}
+                        onDragLeave={() => {
+                          if (overIndex === idx) setOverIndex(null);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          handleDrop(idx);
+                        }}
+                        onDragEnd={() => {
+                          setDragIndex(null);
+                          setOverIndex(null);
+                        }}
+                        className={`flex items-center gap-2 rounded-[12px] border p-2 transition-colors ${
+                          overIndex === idx && dragIndex !== idx
+                            ? 'border-[#2EB88A]/60 bg-[#2EB88A]/10'
+                            : 'border-white/[0.08] bg-white/[0.03]'
+                        }`}
                       >
-                        <span className="w-5 text-center font-mono text-xs text-zinc-500">
-                          {idx + 1}
-                        </span>
+                        {!controlsLockedForMe && (
+                          <span
+                            className="cursor-grab text-[#71717A] active:cursor-grabbing"
+                            title="Drag to reorder"
+                          >
+                            <GripVertical className="h-4 w-4" strokeWidth={1.5} />
+                          </span>
+                        )}
                         <img
                           src={item.artwork}
                           alt={item.title}
-                          className="h-11 w-11 shrink-0 rounded-xl object-cover"
+                          className="h-10 w-10 shrink-0 rounded-[8px] object-cover"
                         />
                         <div className="min-w-0 flex-1">
-                          <p className="truncate text-xs font-semibold text-zinc-100">{item.title}</p>
-                          <p className="truncate text-[11px] text-zinc-400">
+                          <p className="truncate text-xs font-medium text-[#F4F4F5]">
+                            {item.title}
+                          </p>
+                          <p className="truncate text-[11px] text-[#A1A1AA]">
                             {item.artist}
-                            {item.addedBy ? ` • ${item.addedBy}` : ''}
+                            {item.addedBy ? ` · ${item.addedBy}` : ''}
                           </p>
                         </div>
-                        {item.queueItemId && (
-                          <button
-                            type="button"
-                            onClick={() => onRemoveFromQueue(item.queueItemId!)}
-                            aria-label={`Remove ${item.title} from queue`}
-                            title="Remove from queue"
-                            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-rose-500/15 hover:text-rose-400"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+
+                        {!controlsLockedForMe && (
+                          <div className="flex items-center gap-0.5">
+                            <button
+                              type="button"
+                              onClick={() => onReorderQueue(idx, idx - 1)}
+                              disabled={idx === 0}
+                              aria-label={`Move ${item.title} up`}
+                              className="rounded-[8px] p-1 text-[#71717A] hover:bg-white/[0.08] hover:text-[#F4F4F5] disabled:opacity-25"
+                            >
+                              <ArrowUp className="h-3.5 w-3.5" strokeWidth={1.5} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onReorderQueue(idx, idx + 1)}
+                              disabled={idx === queue.length - 1}
+                              aria-label={`Move ${item.title} down`}
+                              className="rounded-[8px] p-1 text-[#71717A] hover:bg-white/[0.08] hover:text-[#F4F4F5] disabled:opacity-25"
+                            >
+                              <ArrowDown className="h-3.5 w-3.5" strokeWidth={1.5} />
+                            </button>
+                            {item.queueItemId && (
+                              <button
+                                type="button"
+                                onClick={() => onRemoveFromQueue(item.queueItemId!)}
+                                aria-label={`Remove ${item.title} from queue`}
+                                className="rounded-[8px] p-1 text-[#71717A] hover:bg-rose-500/15 hover:text-rose-300"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                              </button>
+                            )}
+                          </div>
                         )}
                       </li>
                     ))}
@@ -196,14 +274,12 @@ export function QueueDrawer({
           ) : (
             <div>
               <div className="mb-3 flex items-center justify-between gap-2">
-                <p className="text-[11px] font-medium text-zinc-400">
-                  Saved in local memory • Instant replay (0 API calls)
-                </p>
+                <p className="text-[11px] text-[#71717A]">Saved locally for quick replay</p>
                 {historyTracks.length > 0 && (
                   <button
                     type="button"
                     onClick={onClearHistory}
-                    className="text-[11px] font-semibold text-zinc-500 transition hover:text-rose-300"
+                    className="text-[11px] font-medium text-[#A1A1AA] hover:text-rose-300"
                   >
                     Clear
                   </button>
@@ -211,53 +287,54 @@ export function QueueDrawer({
               </div>
 
               {historyTracks.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-zinc-800 px-4 py-10 text-center text-xs text-zinc-500">
-                  No recently played songs yet. Any track you play is saved here for instant
-                  replay without extra API calls.
+                <div className="rounded-[12px] border border-dashed border-white/[0.08] px-4 py-10 text-center text-xs text-[#71717A]">
+                  No playback history yet.
                 </div>
               ) : (
-                <ul className="space-y-2">
+                <ul className="space-y-1.5">
                   {historyTracks.map((item) => {
                     const isPlayingNow = currentTrack?.videoId === item.videoId;
                     return (
                       <li
                         key={item.videoId}
-                        className={`group flex items-center gap-3 rounded-2xl border p-2.5 transition ${
+                        className={`flex items-center gap-3 rounded-[12px] border p-2 ${
                           isPlayingNow
-                            ? 'border-emerald-500/35 bg-emerald-500/10'
-                            : 'border-white/8 bg-zinc-900/55 hover:border-white/20'
+                            ? 'border-[#2EB88A]/35 bg-[#2EB88A]/[0.08]'
+                            : 'border-white/[0.08] bg-white/[0.03]'
                         }`}
                       >
                         <img
                           src={item.artwork}
                           alt={item.title}
-                          className="h-11 w-11 shrink-0 rounded-xl object-cover"
+                          className="h-10 w-10 shrink-0 rounded-[8px] object-cover"
                         />
                         <div className="min-w-0 flex-1">
-                          <p className="truncate text-xs font-semibold text-zinc-100">{item.title}</p>
-                          <p className="truncate text-[11px] text-zinc-400">
+                          <p className="truncate text-xs font-medium text-[#F4F4F5]">
+                            {item.title}
+                          </p>
+                          <p className="truncate text-[11px] text-[#A1A1AA]">
                             {item.artist}
-                            {item.durationSec > 0 ? ` • ${formatDuration(item.durationSec)}` : ''}
+                            {item.durationSec > 0 ? ` · ${formatDuration(item.durationSec)}` : ''}
                           </p>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1">
                           <button
                             type="button"
+                            disabled={controlsLockedForMe}
                             onClick={() => onPlayNow(item)}
-                            title="Play now"
                             aria-label={`Play ${item.title} now`}
-                            className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/10 bg-zinc-950 text-zinc-200 transition hover:border-emerald-400/50 hover:bg-emerald-500 hover:text-zinc-950"
+                            className="flex h-8 w-8 items-center justify-center rounded-[8px] border border-white/[0.08] bg-white/[0.04] text-[#F4F4F5] hover:bg-white/[0.1] disabled:opacity-35"
                           >
-                            <Play className="h-3.5 w-3.5 fill-current" />
+                            <Play className="h-3.5 w-3.5" strokeWidth={1.5} />
                           </button>
                           <button
                             type="button"
+                            disabled={controlsLockedForMe}
                             onClick={() => onAddToQueue(item)}
-                            title="Add to queue"
                             aria-label={`Queue ${item.title}`}
-                            className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/10 bg-zinc-950 text-zinc-200 transition hover:border-white/25 hover:bg-zinc-800"
+                            className="flex h-8 w-8 items-center justify-center rounded-[8px] border border-white/[0.08] bg-white/[0.04] text-[#A1A1AA] hover:text-[#F4F4F5] disabled:opacity-35"
                           >
-                            <Plus className="h-3.5 w-3.5" />
+                            <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
                           </button>
                         </div>
                       </li>
@@ -268,32 +345,47 @@ export function QueueDrawer({
             </div>
           )}
 
-          {/* Active Listeners */}
+          {/* Room Members */}
           <div>
-            <p className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-              <Users className="h-3.5 w-3.5 text-emerald-400" />
-              Connected Listeners ({listenerCount})
+            <p className="mb-2 flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-[0.06em] text-[#71717A]">
+              <Users className="h-3.5 w-3.5 text-[#2EB88A]" strokeWidth={1.5} />
+              Listeners ({listenerCount})
             </p>
-            {listeners && listeners.length > 0 ? (
-              <div className="flex flex-wrap gap-2">
-                {listeners.map((listener) => (
-                  <span
-                    key={listener.id}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-zinc-900/75 px-3 py-1 text-xs font-medium text-zinc-200"
-                  >
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                    {listener.name}
-                    {typeof listener.syncStats?.bufferDelayMs === 'number' && (
-                      <span className="font-mono text-[10px] text-emerald-300/80">
-                        {listener.syncStats.bufferDelayMs}ms
+            <div className="space-y-1.5">
+              {members.map((m) => (
+                <div
+                  key={m.id}
+                  className="surface-subtle flex items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-xs"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        m.online ? 'bg-[#2EB88A]' : 'bg-[#71717A]'
+                      }`}
+                    />
+                    {m.isMobile ? (
+                      <Smartphone className="h-3.5 w-3.5 shrink-0 text-[#71717A]" strokeWidth={1.5} />
+                    ) : (
+                      <Laptop className="h-3.5 w-3.5 shrink-0 text-[#71717A]" strokeWidth={1.5} />
+                    )}
+                    <span className="truncate font-medium text-[#F4F4F5]">{m.name}</span>
+                    {m.isHost && (
+                      <span className="inline-flex items-center gap-0.5 rounded-[6px] border border-white/[0.08] bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-[#A1A1AA]">
+                        <Crown className="h-2.5 w-2.5 text-[#2EB88A]" strokeWidth={1.5} />
+                        Host
                       </span>
                     )}
+                  </div>
+                  <span className="font-mono text-[11px] tabular-nums text-[#71717A]">
+                    {m.online
+                      ? typeof m.syncStats?.bufferDelayMs === 'number'
+                        ? `${m.syncStats.bufferDelayMs} ms`
+                        : 'online'
+                      : 'reconnecting'}
                   </span>
-                ))}
-              </div>
-            ) : (
-              <p className="text-xs text-zinc-500">{listenerCount} device(s) connected</p>
-            )}
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       </aside>

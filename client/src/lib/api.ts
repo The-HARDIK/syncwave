@@ -1,13 +1,9 @@
-import type { CatalogResponse, JoinRoomResponse, SearchResponse } from './types';
+import type { CatalogResponse, ClientDeviceInfo, SearchResponse } from './types';
 
 function isLocalhostHostname(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
 }
 
-/**
- * Resolves the Express / Socket.io backend URL dynamically so phones on LAN/hotspot
- * automatically hit `http://<window.location.hostname>:4000` instead of `localhost`.
- */
 export function getServerUrl(): string {
   const envUrl = (
     process.env.NEXT_PUBLIC_API_URL ||
@@ -37,10 +33,6 @@ export function getServerUrl(): string {
   return envUrl || 'http://localhost:4000';
 }
 
-/**
- * Resolves the LiveKit WebSocket URL for the current browser host.
- * Rewrites `localhost` / `127.0.0.1` to `window.location.hostname` when accessed from a phone on LAN.
- */
 export function resolveLivekitUrl(serverProvidedUrl?: string): string {
   const envUrl = (process.env.NEXT_PUBLIC_LIVEKIT_URL || '').trim();
   const candidate = envUrl || (serverProvidedUrl || '').trim();
@@ -65,8 +57,61 @@ export function resolveLivekitUrl(serverProvidedUrl?: string): string {
   return candidate || 'ws://localhost:7880';
 }
 
+const CLIENT_ID_STORAGE_KEY = 'syncwave_client_id_v1';
+const DISPLAY_NAME_STORAGE_KEY = 'syncwave_display_name_v1';
 const CATALOG_LOCAL_CACHE_KEY = 'syncwave_catalog_cache_v1';
 const SEARCH_LOCAL_CACHE_KEY = 'syncwave_search_cache_v1';
+
+export function getOrCreateClientId(): string {
+  if (typeof window === 'undefined') return 'client-ssr';
+  try {
+    const existing = window.localStorage.getItem(CLIENT_ID_STORAGE_KEY);
+    if (existing && existing.length >= 8) return existing;
+    const next =
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? `client-${crypto.randomUUID()}`
+        : `client-${Math.random().toString(36).slice(2)}-${Date.now()}`;
+    window.localStorage.setItem(CLIENT_ID_STORAGE_KEY, next);
+    return next;
+  } catch {
+    return `client-${Math.random().toString(36).slice(2)}-${Date.now()}`;
+  }
+}
+
+export function getSavedDisplayName(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return window.localStorage.getItem(DISPLAY_NAME_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveDisplayName(name: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(DISPLAY_NAME_STORAGE_KEY, name.trim().slice(0, 32));
+  } catch {
+    // Ignore storage issues
+  }
+}
+
+export function detectDeviceInfo(): ClientDeviceInfo {
+  if (typeof navigator === 'undefined' || typeof document === 'undefined') {
+    return { isMobile: false, hidden: false };
+  }
+  const ua = navigator.userAgent || '';
+  const uaDataMobile = (navigator as Navigator & { userAgentData?: { mobile?: boolean } })
+    .userAgentData?.mobile;
+  const isMobile =
+    Boolean(uaDataMobile) ||
+    /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua) ||
+    (typeof window !== 'undefined' && window.innerWidth < 768 && 'ontouchstart' in window);
+  return {
+    isMobile,
+    hidden: document.visibilityState === 'hidden',
+  };
+}
 
 function readLocalJson<T>(key: string): T | null {
   if (typeof window === 'undefined') return null;
@@ -83,7 +128,7 @@ function writeLocalJson(key: string, value: unknown): void {
   try {
     window.localStorage.setItem(key, JSON.stringify(value));
   } catch {
-    // Ignore storage quota issues
+    // Ignore
   }
 }
 
@@ -105,27 +150,6 @@ async function fetchWithRetry(
   }
   const detail = lastErr instanceof Error ? lastErr.message : 'Network error';
   throw new Error(`Cannot reach server (${url}): ${detail}`);
-}
-
-export async function joinRoom(pin: string, clientName?: string): Promise<JoinRoomResponse> {
-  const endpoint = `${getServerUrl()}/api/room/join`;
-  const res = await fetchWithRetry(
-    endpoint,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pin, clientName }),
-    },
-    2,
-  );
-
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(
-      `HTTP ${res.status}: ${data.error || res.statusText || 'Failed to join room'}`,
-    );
-  }
-  return data as JoinRoomResponse;
 }
 
 export async function fetchCatalog(): Promise<CatalogResponse> {

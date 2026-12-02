@@ -6,58 +6,60 @@ import {
   Pause,
   SkipBack,
   SkipForward,
+  Shuffle,
+  Repeat,
+  Repeat1,
   Volume2,
   VolumeX,
   Disc3,
   Loader2,
-  Radio,
   SlidersHorizontal,
   RefreshCw,
+  Lock,
 } from 'lucide-react';
+import { computeLivePositionMs } from '@/lib/clockSync';
 import type {
-  PlaybackProgress,
-  RoomListener,
-  RoomStatus,
-  SyncPreset,
+  PlaybackSnapshot,
+  RelayStatus,
+  RepeatMode,
   SyncStats,
-  Track,
 } from '@/lib/types';
 
 interface NowPlayingCardProps {
-  track: Track | null;
-  status: RoomStatus;
-  playbackProgress: PlaybackProgress;
+  playback: PlaybackSnapshot;
+  serverOffsetMs: number;
+  shuffle: boolean;
+  repeat: RepeatMode;
+  controlsLocked: boolean;
+  isHost: boolean;
   hasPrevious: boolean;
   hasNextInQueue: boolean;
-  listeners: RoomListener[];
   isMuted: boolean;
   volume: number;
   audioConnected: boolean;
-  syncPreset: SyncPreset;
-  roomTargetDelayMs: number;
-  autoAlign: boolean;
-  localDelayMs: number;
+  targetBufferMs: number;
   syncDriftDetected: boolean;
   syncStats: SyncStats;
-  onChangeSyncPreset: (preset: SyncPreset) => void;
-  onToggleAutoAlign: (autoAlign: boolean) => void;
-  onLocalDelayChange: (delayMs: number) => void;
+  relayStatus: RelayStatus;
+  onChangeTargetBuffer: (ms: number) => void;
   onResyncAudio: () => void;
   onPlay: () => void;
   onPause: () => void;
   onPrevious: () => void;
   onSkip: () => void;
-  onSeek: (positionSec: number) => void;
+  onSeek: (positionMs: number) => void;
+  onToggleShuffle: () => void;
+  onToggleRepeat: () => void;
   onToggleMute: () => void;
   onVolumeChange: (val: number) => void;
 }
 
-function formatTime(sec: number): string {
-  if (!Number.isFinite(sec) || sec <= 0) return '0:00';
-  const total = Math.floor(sec);
-  const hrs = Math.floor(total / 3600);
-  const mins = Math.floor((total % 3600) / 60);
-  const secs = total % 60;
+export function formatTimeMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0:00';
+  const totalSec = Math.floor(ms / 1000);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
   if (hrs > 0) {
     return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
@@ -65,197 +67,187 @@ function formatTime(sec: number): string {
 }
 
 export function NowPlayingCard({
-  track,
-  status,
-  playbackProgress,
+  playback,
+  serverOffsetMs,
+  shuffle,
+  repeat,
+  controlsLocked,
+  isHost,
   hasPrevious,
   hasNextInQueue,
-  listeners,
   isMuted,
   volume,
   audioConnected,
-  syncPreset,
-  roomTargetDelayMs,
-  autoAlign,
-  localDelayMs,
+  targetBufferMs,
   syncDriftDetected,
   syncStats,
-  onChangeSyncPreset,
-  onToggleAutoAlign,
-  onLocalDelayChange,
+  relayStatus,
+  onChangeTargetBuffer,
   onResyncAudio,
   onPlay,
   onPause,
   onPrevious,
   onSkip,
   onSeek,
+  onToggleShuffle,
+  onToggleRepeat,
   onToggleMute,
   onVolumeChange,
 }: NowPlayingCardProps) {
-  const [showSyncMenu, setShowSyncMenu] = useState(false);
+  const [showSyncPopover, setShowSyncPopover] = useState(false);
   const [resyncing, setResyncing] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
-  const [displayTime, setDisplayTime] = useState(playbackProgress.currentTime || 0);
-  const scrubTimeRef = useRef<number>(playbackProgress.currentTime || 0);
-  const isScrubbingRef = useRef(false);
+  const [scrubMs, setScrubMs] = useState(0);
+  const [livePositionMs, setLivePositionMs] = useState(() =>
+    computeLivePositionMs(playback, serverOffsetMs),
+  );
 
+  const isScrubbingRef = useRef(false);
+  const scrubMsRef = useRef(0);
+
+  const track = playback.track;
+  const status = playback.state;
   const isPlaying = status === 'playing';
   const isLoading = status === 'loading';
+  const lockedForMe = controlsLocked && !isHost;
 
+  // Deterministic requestAnimationFrame clock-synced progress counter (no periodic server polling)
   useEffect(() => {
-    if (!isScrubbing) {
-      const next = playbackProgress.currentTime || 0;
-      setDisplayTime(next);
-      scrubTimeRef.current = next;
-    }
-  }, [playbackProgress.currentTime, track?.videoId, isScrubbing]);
+    setLivePositionMs(computeLivePositionMs(playback, serverOffsetMs));
+    if (playback.state !== 'playing') return;
 
-  useEffect(() => {
-    if (!isPlaying || isScrubbing) return;
-    const timer = setInterval(() => {
-      setDisplayTime((prev) => {
-        const maxDur = playbackProgress.duration || track?.durationSec || 0;
-        const next = prev + 0.5;
-        return maxDur > 0 ? Math.min(next, maxDur) : next;
-      });
-    }, 500);
-    return () => clearInterval(timer);
-  }, [isPlaying, isScrubbing, playbackProgress.duration, track?.durationSec]);
+    let rafId = 0;
+    const tick = () => {
+      if (!isScrubbingRef.current) {
+        setLivePositionMs(computeLivePositionMs(playback, serverOffsetMs));
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [playback, serverOffsetMs]);
 
-  const duration = playbackProgress.duration || track?.durationSec || 0;
-  const elapsed = Math.min(displayTime, duration || Infinity);
-  const progressPct = duration > 0 ? Math.min(100, Math.max(0, (elapsed / duration) * 100)) : 0;
-  const canSeek = Boolean(track && duration > 0 && !isLoading);
+  const durationMs =
+    playback.durationMs || (track?.durationSec ? track.durationSec * 1000 : 0);
+  const displayedMs = isScrubbing ? scrubMs : livePositionMs;
+  const clampedMs = durationMs > 0 ? Math.min(displayedMs, durationMs) : displayedMs;
+  const remainingMs = durationMs > 0 ? Math.max(0, durationMs - clampedMs) : 0;
+  const progressPct =
+    durationMs > 0 ? Math.min(100, Math.max(0, (clampedMs / durationMs) * 100)) : 0;
+  const canSeek = Boolean(track && durationMs > 0 && !isLoading && !lockedForMe);
 
   const commitSeek = () => {
+    if (!isScrubbingRef.current) return;
     isScrubbingRef.current = false;
-    if (!canSeek) {
-      setIsScrubbing(false);
-      return;
-    }
-    const targetSec = Math.max(0, Math.min(scrubTimeRef.current, duration));
     setIsScrubbing(false);
-    setDisplayTime(targetSec);
-    onSeek(targetSec);
+    if (!canSeek) return;
+    const target = Math.max(0, Math.min(scrubMsRef.current, durationMs));
+    setLivePositionMs(target);
+    onSeek(target);
   };
 
-  const handleResyncClick = () => {
+  const handleResync = () => {
     setResyncing(true);
     onResyncAudio();
-    setTimeout(() => setResyncing(false), 600);
+    setTimeout(() => setResyncing(false), 500);
   };
 
-  return (
-    <section className="relative overflow-hidden rounded-3xl border border-white/10 bg-zinc-900/65 p-5 shadow-2xl backdrop-blur-xl sm:p-7">
-      {/* Dynamic Ambient Artwork Aura */}
-      {track?.artwork && (
-        <div
-          className="pointer-events-none absolute -inset-12 opacity-25 blur-3xl saturate-150 transition-all duration-1000"
-          style={{
-            backgroundImage: `url(${track.artwork})`,
-            backgroundSize: 'cover',
-            backgroundPosition: 'center',
-          }}
-        />
-      )}
-      <div className="pointer-events-none absolute inset-0 bg-gradient-to-br from-zinc-950/60 via-zinc-950/45 to-zinc-950/85" />
+  const driftAlert =
+    syncDriftDetected ||
+    (syncStats.bufferDelayMs !== null &&
+      Math.abs(syncStats.bufferDelayMs - targetBufferMs) > 150);
 
-      <div className="relative space-y-5">
-        <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
-          {/* Track Artwork + Metadata */}
-          <div className="flex items-center gap-4 min-w-0 sm:gap-5">
-            <div className="relative h-20 w-20 shrink-0 overflow-hidden rounded-2xl border border-white/15 bg-zinc-950 shadow-2xl sm:h-28 sm:w-28">
+  return (
+    <section
+      aria-label="Audio Player"
+      className="surface-glass rounded-[20px] p-5 sm:p-6"
+    >
+      <div className="space-y-5">
+        <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
+          {/* Album Art + Track Metadata */}
+          <div className="flex min-w-0 items-center gap-4 sm:gap-5">
+            <div className="relative h-20 w-20 shrink-0 overflow-hidden rounded-[12px] border border-white/[0.08] bg-[#121216] shadow-[0_10px_28px_rgba(0,0,0,0.45)] sm:h-24 sm:w-24">
               {track?.artwork ? (
                 <img
                   src={track.artwork}
                   alt={track.title}
-                  className={`h-full w-full object-cover transition duration-700 ${
-                    isPlaying ? 'scale-[1.03]' : 'scale-100'
-                  }`}
+                  className="h-full w-full object-cover"
                 />
               ) : (
-                <div className="flex h-full w-full items-center justify-center text-zinc-700">
-                  <Disc3 className="h-10 w-10" />
-                </div>
-              )}
-
-              {/* Live Animated Soundwave Overlay */}
-              {isPlaying && (
-                <div className="absolute bottom-1.5 right-1.5 flex h-5 items-end gap-0.5 rounded-md bg-black/70 px-1.5 py-1 backdrop-blur-md">
-                  <span className="soundwave-bar w-0.5 rounded-full bg-emerald-400" />
-                  <span className="soundwave-bar w-0.5 rounded-full bg-emerald-400" />
-                  <span className="soundwave-bar w-0.5 rounded-full bg-emerald-400" />
-                  <span className="soundwave-bar w-0.5 rounded-full bg-emerald-400" />
+                <div className="flex h-full w-full items-center justify-center text-[#71717A]">
+                  <Disc3 className="h-9 w-9" strokeWidth={1.5} />
                 </div>
               )}
             </div>
 
-            <div className="min-w-0 flex-1">
-              <div className="mb-2 flex flex-wrap items-center gap-2">
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                    isPlaying
-                      ? 'border border-emerald-400/30 bg-emerald-500/15 text-emerald-300'
-                      : isLoading
-                        ? 'border border-amber-400/30 bg-amber-500/15 text-amber-300'
-                        : 'border border-white/10 bg-zinc-800/80 text-zinc-400'
-                  }`}
-                >
-                  <Radio className={`h-3 w-3 ${isPlaying ? 'animate-pulse' : ''}`} />
-                  {isPlaying
-                    ? 'Live Sync'
-                    : isLoading
-                      ? 'Loading Track...'
-                      : status === 'paused'
-                        ? 'Paused'
-                        : 'Room Idle'}
-                </span>
-
+            <div className="min-w-0 flex-1 space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowSyncMenu((v) => !v)}
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
-                    syncDriftDetected
-                      ? 'border-amber-400/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
-                      : audioConnected
-                        ? 'border-white/10 bg-white/5 text-zinc-300 hover:border-emerald-400/40 hover:text-emerald-200'
-                        : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                  onClick={() => setShowSyncPopover((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-[8px] border px-2.5 py-1 text-[11px] font-medium tabular-nums transition-colors duration-150 ease-out ${
+                    driftAlert
+                      ? 'border-amber-500/35 bg-amber-500/10 text-amber-300'
+                      : 'border-white/[0.08] bg-white/[0.04] text-[#A1A1AA] hover:text-[#F4F4F5]'
                   }`}
-                  title="WebRTC audio buffer & sync tuning"
+                  title="WebRTC audio buffer and relay details"
                 >
-                  <SlidersHorizontal className="h-3 w-3 text-emerald-400" />
-                  {audioConnected
-                    ? syncStats.bufferDelayMs !== null
-                      ? `${syncStats.bufferDelayMs}ms${localDelayMs > 0 ? ` +${localDelayMs}ms` : ''} sync`
-                      : 'WebRTC Ready'
-                    : 'Connecting Stream...'}
+                  <SlidersHorizontal className="h-3 w-3 text-[#2EB88A]" strokeWidth={1.5} />
+                  {audioConnected ? (
+                    syncStats.bufferDelayMs !== null ? (
+                      <span>Synced · {syncStats.bufferDelayMs} ms</span>
+                    ) : (
+                      <span>Synced</span>
+                    )
+                  ) : (
+                    <span>Connecting</span>
+                  )}
                 </button>
+
+                {relayStatus.mode !== 'idle' && (
+                  <span className="inline-flex items-center rounded-[8px] border border-white/[0.08] bg-white/[0.035] px-2 py-1 text-[11px] text-[#71717A]">
+                    {relayStatus.label}
+                  </span>
+                )}
+
+                {controlsLocked && (
+                  <span className="inline-flex items-center gap-1 rounded-[8px] border border-white/[0.08] bg-white/[0.04] px-2 py-1 text-[11px] text-[#A1A1AA]">
+                    <Lock className="h-3 w-3" strokeWidth={1.5} />
+                    {isHost ? 'Locked' : 'Host Locked'}
+                  </span>
+                )}
               </div>
 
-              <h2 className="truncate text-lg font-bold tracking-tight text-white sm:text-2xl">
-                {track ? track.title : 'Ready to Jam'}
+              <h2
+                className="truncate text-lg font-semibold tracking-[-0.02em] text-[#F4F4F5] sm:text-2xl"
+                title={track ? track.title : undefined}
+              >
+                {track ? track.title : 'No Track Active'}
               </h2>
-              <p className="mt-0.5 truncate text-xs text-zinc-300/80 sm:text-sm">
+              <p
+                className="truncate text-xs text-[#A1A1AA] sm:text-sm"
+                title={track ? track.artist : undefined}
+              >
                 {track
-                  ? `${track.artist}${track.addedBy ? ` • Added by ${track.addedBy}` : ''}`
-                  : 'Pick any song below or search YouTube to start synchronized playback.'}
+                  ? `${track.artist}${track.addedBy ? ` · ${track.addedBy}` : ''}`
+                  : 'Select a track from the catalog or search below.'}
               </p>
             </div>
           </div>
 
-          {/* Transport & Local Volume Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-3 sm:justify-end sm:gap-4">
-            <div className="flex items-center gap-2 rounded-full border border-white/10 bg-zinc-950/70 px-3.5 py-2 backdrop-blur-md">
+          {/* Transport + Volume */}
+          <div className="flex flex-wrap items-center justify-between gap-4 lg:justify-end">
+            <div className="flex items-center gap-2 rounded-[12px] border border-white/[0.08] bg-white/[0.035] px-3 py-2">
               <button
                 type="button"
                 onClick={onToggleMute}
-                aria-label={isMuted ? 'Unmute local audio' : 'Mute local audio'}
-                className="text-zinc-300 transition hover:text-white"
+                aria-label={isMuted ? 'Unmute volume' : 'Mute volume'}
+                className="text-[#A1A1AA] transition-colors duration-150 hover:text-[#F4F4F5]"
               >
                 {isMuted || volume === 0 ? (
-                  <VolumeX className="h-4 w-4 text-rose-400" />
+                  <VolumeX className="h-4 w-4 text-rose-400" strokeWidth={1.5} />
                 ) : (
-                  <Volume2 className="h-4 w-4" />
+                  <Volume2 className="h-4 w-4" strokeWidth={1.5} />
                 )}
               </button>
               <input
@@ -266,113 +258,136 @@ export function NowPlayingCard({
                 suppressHydrationWarning
                 value={isMuted ? 0 : volume}
                 onChange={(e) => onVolumeChange(Number(e.target.value))}
-                aria-label="Local volume"
+                aria-label="Volume"
                 className="w-20 sm:w-24"
               />
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 sm:gap-2">
               <button
                 type="button"
-                onClick={handleResyncClick}
-                disabled={!audioConnected}
-                title="Flush local buffer & re-sync with room"
-                aria-label="Re-sync audio"
-                className="flex h-10 w-10 items-center justify-center rounded-full border border-white/10 bg-zinc-950/75 text-zinc-300 transition hover:border-emerald-400/40 hover:text-emerald-300 active:scale-95 disabled:opacity-35"
+                onClick={onToggleShuffle}
+                disabled={lockedForMe}
+                aria-label="Toggle shuffle"
+                aria-pressed={shuffle}
+                title="Shuffle"
+                className={`flex h-10 w-10 items-center justify-center rounded-[12px] transition-colors duration-150 ease-out disabled:cursor-not-allowed disabled:opacity-35 ${
+                  shuffle
+                    ? 'bg-[#2EB88A]/15 text-[#2EB88A]'
+                    : 'text-[#A1A1AA] hover:bg-white/[0.06] hover:text-[#F4F4F5]'
+                }`}
               >
-                <RefreshCw className={`h-4 w-4 ${resyncing ? 'animate-spin text-emerald-400' : ''}`} />
+                <Shuffle className="h-4 w-4" strokeWidth={1.5} />
               </button>
 
               <button
                 type="button"
                 onClick={onPrevious}
-                disabled={!hasPrevious}
-                title="Previous track (Ctrl + Left)"
+                disabled={lockedForMe || (!hasPrevious && !track)}
                 aria-label="Previous track"
-                className="flex h-11 w-11 items-center justify-center rounded-full border border-white/10 bg-zinc-950/75 text-zinc-100 transition hover:border-white/25 hover:bg-zinc-800 active:scale-95 disabled:cursor-not-allowed disabled:opacity-35"
+                title="Previous track (Ctrl + Left)"
+                className="flex h-10 w-10 items-center justify-center rounded-[12px] text-[#F4F4F5] transition-colors duration-150 ease-out hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-35"
               >
-                <SkipBack className="h-4 w-4" />
+                <SkipBack className="h-4 w-4" strokeWidth={1.5} />
               </button>
 
               <button
                 type="button"
                 onClick={isPlaying ? onPause : onPlay}
-                disabled={isLoading || (!track && !hasNextInQueue)}
-                title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
+                disabled={lockedForMe || isLoading || (!track && !hasNextInQueue)}
                 aria-label={isPlaying ? 'Pause' : 'Play'}
-                className="flex h-13 w-13 items-center justify-center rounded-full bg-white text-zinc-950 shadow-[0_0_24px_-4px_rgba(255,255,255,0.45)] transition hover:scale-105 hover:bg-emerald-400 hover:shadow-emerald-400/40 active:scale-95 disabled:cursor-not-allowed disabled:opacity-35"
+                title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
+                className="flex h-12 w-12 items-center justify-center rounded-full bg-[#F4F4F5] text-[#0B0B0D] transition-[opacity,transform] duration-150 ease-out hover:opacity-90 active:scale-95 disabled:cursor-not-allowed disabled:opacity-35"
               >
                 {isLoading ? (
-                  <Loader2 className="h-5 w-5 animate-spin" />
+                  <Loader2 className="h-5 w-5 animate-spin" strokeWidth={1.5} />
                 ) : isPlaying ? (
-                  <Pause className="h-5 w-5 fill-current" />
+                  <Pause className="h-5 w-5" strokeWidth={1.75} />
                 ) : (
-                  <Play className="h-5 w-5 translate-x-0.5 fill-current" />
+                  <Play className="h-5 w-5 translate-x-0.5" strokeWidth={1.75} />
                 )}
               </button>
 
               <button
                 type="button"
                 onClick={onSkip}
-                disabled={!track && !hasNextInQueue}
+                disabled={lockedForMe || (!track && !hasNextInQueue)}
+                aria-label="Next track"
                 title="Next track (Ctrl + Right)"
-                aria-label="Skip track"
-                className="flex h-11 w-11 items-center justify-center rounded-full border border-white/10 bg-zinc-950/75 text-zinc-100 transition hover:border-white/25 hover:bg-zinc-800 active:scale-95 disabled:cursor-not-allowed disabled:opacity-35"
+                className="flex h-10 w-10 items-center justify-center rounded-[12px] text-[#F4F4F5] transition-colors duration-150 ease-out hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-35"
               >
-                <SkipForward className="h-4 w-4" />
+                <SkipForward className="h-4 w-4" strokeWidth={1.5} />
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleRepeat}
+                disabled={lockedForMe}
+                aria-label={`Repeat mode: ${repeat}`}
+                title={`Repeat: ${repeat}`}
+                className={`flex h-10 w-10 items-center justify-center rounded-[12px] transition-colors duration-150 ease-out disabled:cursor-not-allowed disabled:opacity-35 ${
+                  repeat !== 'off'
+                    ? 'bg-[#2EB88A]/15 text-[#2EB88A]'
+                    : 'text-[#A1A1AA] hover:bg-white/[0.06] hover:text-[#F4F4F5]'
+                }`}
+              >
+                {repeat === 'one' ? (
+                  <Repeat1 className="h-4 w-4" strokeWidth={1.5} />
+                ) : (
+                  <Repeat className="h-4 w-4" strokeWidth={1.5} />
+                )}
               </button>
             </div>
           </div>
         </div>
 
-        {/* Interactive Synchronized Progress & Scrub Bar */}
+        {/* Interactive Scrub Progress Bar */}
         {track && (
-          <div className="space-y-1.5 pt-1">
-            <div className="group relative flex h-5 items-center">
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10 transition-all group-hover:h-2">
+          <div className="space-y-2 pt-1">
+            <div className="group relative flex h-5 touch-none items-center">
+              <div className="h-1 w-full overflow-hidden rounded-full bg-white/[0.12] transition-[height] duration-150 group-hover:h-1.5">
                 <div
-                  className={`h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-300 ${
-                    isScrubbing ? '' : 'transition-[width] duration-300'
-                  } ${isPlaying ? 'progress-bar-fill' : ''}`}
-                  style={{ width: `${duration > 0 ? progressPct : isPlaying ? 100 : 0}%` }}
+                  className="h-full rounded-full bg-[#2EB88A]"
+                  style={{ width: `${durationMs > 0 ? progressPct : isPlaying ? 100 : 0}%` }}
                 />
               </div>
 
               {canSeek && (
                 <>
-                  {/* Draggable thumb indicator */}
                   <div
-                    className={`pointer-events-none absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-[0_0_10px_rgba(52,211,153,0.7)] ring-2 ring-emerald-400 transition-opacity ${
-                      isScrubbing ? 'scale-110 opacity-100' : 'opacity-0 group-hover:opacity-100'
+                    className={`pointer-events-none absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F4F4F5] shadow-[0_2px_6px_rgba(0,0,0,0.6)] transition-opacity duration-150 ${
+                      isScrubbing ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
                     }`}
                     style={{ left: `${progressPct}%` }}
                   />
                   <input
                     type="range"
                     min={0}
-                    max={duration}
-                    step={0.5}
-                    value={elapsed}
+                    max={durationMs}
+                    step={500}
+                    value={clampedMs}
                     aria-label="Seek track position"
                     onPointerDown={() => {
                       isScrubbingRef.current = true;
+                      scrubMsRef.current = clampedMs;
+                      setScrubMs(clampedMs);
                       setIsScrubbing(true);
                     }}
                     onChange={(e) => {
                       const val = Number(e.target.value);
-                      scrubTimeRef.current = val;
-                      setDisplayTime(val);
-                      if (!isScrubbingRef.current && canSeek) {
-                        onSeek(val);
-                      }
+                      scrubMsRef.current = val;
+                      setScrubMs(val);
                     }}
                     onPointerUp={commitSeek}
+                    onTouchEnd={commitSeek}
+                    onMouseUp={commitSeek}
                     onPointerCancel={() => {
                       isScrubbingRef.current = false;
                       setIsScrubbing(false);
                     }}
                     onKeyUp={(e) => {
                       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                        isScrubbingRef.current = true;
                         commitSeek();
                       }
                     }}
@@ -381,157 +396,58 @@ export function NowPlayingCard({
                 </>
               )}
             </div>
-            <div className="flex items-center justify-between font-mono text-[11px] text-zinc-400">
-              <span>{formatTime(elapsed)}</span>
-              <span>{duration > 0 ? formatTime(duration) : 'LIVE'}</span>
+
+            <div className="flex items-center justify-between font-mono text-[11px] tabular-nums text-[#A1A1AA]">
+              <span>{formatTimeMs(clampedMs)}</span>
+              <span>{durationMs > 0 ? `-${formatTimeMs(remainingMs)}` : 'LIVE'}</span>
             </div>
           </div>
         )}
 
-        {/* Sync Buffer Tuning Panel (Collapsible) */}
-        {showSyncMenu && (
-          <div className="space-y-3.5 rounded-2xl border border-white/10 bg-zinc-950/85 px-4 py-3.5 text-xs backdrop-blur-md">
+        {/* Quiet Sync Diagnostics Popover */}
+        {showSyncPopover && (
+          <div className="surface-subtle rounded-[12px] p-3.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="space-y-0.5">
-                <p className="font-semibold text-zinc-100">
-                  Room WebRTC Buffer Target ({roomTargetDelayMs}ms)
+              <div>
+                <p className="font-medium text-[#F4F4F5]">
+                  WebRTC Music Jitter Target ({targetBufferMs} ms)
                 </p>
-                <p className="text-[11px] text-zinc-400">
-                  Synced across all devices
-                  {syncStats.jitterMs !== null ? ` • Jitter: ${syncStats.jitterMs}ms` : ''}
-                  {syncStats.rttMs !== null ? ` • RTT: ${syncStats.rttMs}ms` : ''}
+                <p className="mt-0.5 text-[11px] tabular-nums text-[#A1A1AA]">
+                  Buffer: {syncStats.bufferDelayMs ?? '—'} ms · Jitter: {syncStats.jitterMs ?? '—'} ms · RTT:{' '}
+                  {syncStats.rttMs ?? '—'} ms
                 </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => onToggleAutoAlign(!autoAlign)}
-                  className={`rounded-xl px-2.5 py-1.5 text-[11px] font-semibold transition ${
-                    autoAlign
-                      ? 'border border-emerald-400/40 bg-emerald-500/15 text-emerald-300'
-                      : 'border border-white/10 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
-                  }`}
-                  title="Automatically match room target buffer to the slowest Wi-Fi device"
-                >
-                  Auto-Align: {autoAlign ? 'ON' : 'OFF'}
-                </button>
-
-                {(
-                  [
-                    { id: 'ultra', label: 'Low (50ms)' },
-                    { id: 'balanced', label: 'Balanced (80ms)' },
-                    { id: 'stable', label: 'WiFi Safe (140ms)' },
-                  ] as const
-                ).map((opt) => (
+                {[300, 400, 550].map((ms) => (
                   <button
-                    key={opt.id}
+                    key={ms}
                     type="button"
-                    onClick={() => onChangeSyncPreset(opt.id)}
-                    className={`rounded-xl px-2.5 py-1.5 text-[11px] font-semibold transition ${
-                      syncPreset === opt.id
-                        ? 'bg-emerald-500 text-zinc-950'
-                        : 'border border-white/10 bg-zinc-900 text-zinc-300 hover:bg-zinc-800'
+                    disabled={lockedForMe}
+                    onClick={() => onChangeTargetBuffer(ms)}
+                    className={`rounded-[8px] px-2.5 py-1.5 font-mono text-[11px] font-medium tabular-nums transition-colors duration-150 disabled:opacity-35 ${
+                      targetBufferMs === ms
+                        ? 'bg-[#2EB88A] text-[#071410]'
+                        : 'border border-white/[0.08] bg-white/[0.04] text-[#A1A1AA] hover:text-[#F4F4F5]'
                     }`}
                   >
-                    {opt.label}
+                    {ms}ms
                   </button>
                 ))}
-              </div>
-            </div>
-
-            {listeners.some((l) => typeof l.syncStats?.bufferDelayMs === 'number') && (
-              <div className="flex flex-wrap items-center gap-2 border-t border-white/8 pt-2.5 text-[11px] text-zinc-400">
-                <span className="font-medium text-zinc-300">Devices:</span>
-                {listeners.map((l) => (
-                  <span
-                    key={l.id}
-                    className="rounded-lg border border-white/8 bg-white/5 px-2 py-0.5 text-zinc-300"
-                  >
-                    {l.name}:{' '}
-                    <span className="font-mono text-emerald-300">
-                      {typeof l.syncStats?.bufferDelayMs === 'number'
-                        ? `${l.syncStats.bufferDelayMs}ms`
-                        : '—'}
-                    </span>
-                  </span>
-                ))}
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/8 pt-3">
-              <div className="space-y-0.5">
-                <p className="font-semibold text-zinc-100">
-                  This Device Fine-Tune Delay:{' '}
-                  <span className="font-mono text-emerald-400">+{localDelayMs}ms</span>
-                </p>
-                <p className="text-[11px] text-zinc-400">
-                  2ms precision nudge on whichever WebRTC device sounds early
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => onLocalDelayChange(localDelayMs - 2)}
-                  disabled={localDelayMs <= 0}
-                  className="rounded-lg border border-white/10 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-200 hover:bg-zinc-800 disabled:opacity-35"
+                  onClick={handleResync}
+                  disabled={!audioConnected}
+                  className="inline-flex items-center gap-1 rounded-[8px] border border-white/[0.08] bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-[#F4F4F5] transition-colors hover:bg-white/[0.08] disabled:opacity-35"
                 >
-                  -2ms
-                </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={300}
-                  step={2}
-                  suppressHydrationWarning
-                  value={localDelayMs}
-                  onChange={(e) => onLocalDelayChange(Number(e.target.value))}
-                  aria-label="Device audio delay offset in milliseconds"
-                  className="w-28 sm:w-36"
-                />
-                <button
-                  type="button"
-                  onClick={() => onLocalDelayChange(localDelayMs + 2)}
-                  disabled={localDelayMs >= 300}
-                  className="rounded-lg border border-white/10 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-200 hover:bg-zinc-800 disabled:opacity-35"
-                >
-                  +2ms
-                </button>
-                {localDelayMs > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => onLocalDelayChange(0)}
-                    className="rounded-lg border border-white/10 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-400 hover:text-white"
-                  >
-                    Reset
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="hidden items-center justify-between border-t border-white/5 pt-2 text-[10px] text-zinc-500 sm:flex">
-              <span>Shortcuts:</span>
-              <span className="font-mono">
-                Space (Play/Pause) • Ctrl+←/→ (Prev/Next) • Shift+↑/↓ (Volume)
-              </span>
-            </div>
-
-            {syncDriftDetected && (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-                <span>
-                  This device&apos;s WebRTC buffer drifted above the room target. Tap Re-sync to
-                  flush it.
-                </span>
-                <button
-                  type="button"
-                  onClick={handleResyncClick}
-                  className="shrink-0 rounded-lg bg-amber-400 px-2.5 py-1 font-semibold text-zinc-950"
-                >
-                  Re-sync Now
+                  <RefreshCw
+                    className={`h-3 w-3 ${resyncing ? 'animate-spin' : ''}`}
+                    strokeWidth={1.5}
+                  />
+                  Re-sync
                 </button>
               </div>
-            )}
+            </div>
           </div>
         )}
       </div>

@@ -26,25 +26,31 @@ export interface CatalogPlaylist {
 }
 
 export type RoomStatus = 'idle' | 'loading' | 'playing' | 'paused';
-
-export interface PlaybackProgress {
-  currentTime: number;
-  duration: number;
-  serverTime?: number;
-}
+export type RepeatMode = 'off' | 'all' | 'one';
 
 export interface SyncStats {
   bufferDelayMs: number | null;
   jitterMs: number | null;
   rttMs: number | null;
-  hwLatencyMs?: number | null;
 }
 
-export interface RoomSyncConfig {
-  preset: SyncPreset;
-  targetDelayMs: number;
-  targetTotalMs?: number;
-  autoAlign: boolean;
+export interface PlaybackSnapshot {
+  trackId: string | null;
+  track: Track | null;
+  state: RoomStatus;
+  positionMs: number;
+  startedAtServerMs: number;
+  durationMs: number;
+  generation: number;
+  updatedAtServerMs: number;
+  error: string | null;
+}
+
+export interface RelayStatus {
+  mode: 'idle' | 'server' | 'browser' | 'failover';
+  label: string;
+  clientId: string | null;
+  memberName: string | null;
 }
 
 export type AudioCaptureMode =
@@ -55,35 +61,62 @@ export type AudioCaptureMode =
   | 'silent'
   | 'unknown';
 
-export interface RoomListener {
+export interface RoomMember {
   id: string;
+  socketId: string | null;
   name: string;
+  isHost: boolean;
+  isMobile: boolean;
+  hidden: boolean;
+  online: boolean;
   joinedAt: number;
   syncStats?: SyncStats | null;
 }
 
 export interface RoomState {
   pin: string;
-  status: RoomStatus;
-  currentTrack: Track | null;
-  queue: Track[];
-  history?: Track[];
-  hasPrevious?: boolean;
-  listenerCount: number;
-  listeners?: RoomListener[];
-  syncConfig?: RoomSyncConfig;
+  name: string;
+  hostId: string | null;
+  controlsLocked: boolean;
+  shuffle: boolean;
+  repeat: RepeatMode;
+  version: number;
+  lastActionId: string | null;
+  lastClientId: string | null;
+  createdAt: number;
+  relayStatus: RelayStatus;
+  syncConfig: {
+    targetBufferMs: number;
+  };
   audioCaptureMode?: AudioCaptureMode;
-  startedAt?: number;
-  updatedAt: number;
-  playback?: PlaybackProgress;
-  playbackError?: string | null;
+  playback: PlaybackSnapshot;
+  queue: Track[];
+  history: Track[];
+  hasPrevious: boolean;
+  members: RoomMember[];
+  listenerCount: number;
 }
 
-export interface JoinRoomResponse {
-  token: string;
-  livekitUrl: string;
-  participantId: string;
+export interface RoomJoinedPayload {
+  pin: string;
   roomState: RoomState;
+  livekit: {
+    url: string;
+    token: string;
+    participantId: string;
+  };
+}
+
+export interface RoomError {
+  code: 'NOT_FOUND' | 'FULL' | 'INVALID' | 'FORBIDDEN';
+  message: string;
+}
+
+export interface RoomToast {
+  id: string;
+  type: 'info' | 'warning' | 'error';
+  message: string;
+  serverTimeMs: number;
 }
 
 export interface CatalogResponse {
@@ -102,10 +135,7 @@ export interface SearchResponse {
   expiresAt?: number;
 }
 
-export type SyncPreset = 'ultra' | 'balanced' | 'stable';
-
-export const SYNC_PRESET_DELAY_SEC: Record<SyncPreset, number> = {
-  ultra: 0.05,
-  balanced: 0.08,
-  stable: 0.14,
-};
+export interface ClientDeviceInfo {
+  isMobile: boolean;
+  hidden: boolean;
+}
