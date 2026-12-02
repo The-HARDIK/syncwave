@@ -19,6 +19,8 @@ export class RoomManager {
     this.history = [];
     this.previousStack = [];
     this.listeners = new Map();
+    this.preferredRelaySocketId = null;
+    this.activeRelayRequest = null;
     this.transitionLock = Promise.resolve();
     this.playbackProgress = { currentTime: 0, duration: 0 };
     this.playbackError = null;
@@ -133,14 +135,118 @@ export class RoomManager {
       joinedAt: Date.now(),
       syncStats: null,
     });
+    if (!this.preferredRelaySocketId) {
+      this.preferredRelaySocketId = socketId;
+    }
     this.broadcastState();
   }
 
   unregisterListener(socketId) {
+    if (this.preferredRelaySocketId === socketId) {
+      this.preferredRelaySocketId = null;
+    }
+    if (this.activeRelayRequest?.socketId === socketId) {
+      const relayId = this.activeRelayRequest.relayId;
+      const relayStatus = this.audioPipeline?.getRelayStatus?.();
+      if (!relayStatus || !relayStatus.started) {
+        this.handleClientRelayFailed(socketId, {
+          relayId,
+          reason: 'Relaying listener disconnected',
+        });
+      }
+    }
     if (this.listeners.delete(socketId)) {
       this._recomputeAutoSyncTarget(false);
       this.broadcastState();
     }
+  }
+
+  setPreferredRelaySocket(socketId) {
+    if (socketId && this.listeners.has(socketId)) {
+      this.preferredRelaySocketId = socketId;
+    }
+  }
+
+  _pickRelaySocket(excludeIds = new Set()) {
+    const socketsMap = this.io?.sockets?.sockets;
+    if (!socketsMap) return null;
+
+    if (
+      this.preferredRelaySocketId &&
+      !excludeIds.has(this.preferredRelaySocketId) &&
+      socketsMap.get(this.preferredRelaySocketId)?.connected
+    ) {
+      return socketsMap.get(this.preferredRelaySocketId);
+    }
+
+    for (const id of this.listeners.keys()) {
+      if (excludeIds.has(id)) continue;
+      const sock = socketsMap.get(id);
+      if (sock?.connected) return sock;
+    }
+    return null;
+  }
+
+  requestClientRelay({ relayId, relayToken, videoId, generation }) {
+    const targetSocket = this._pickRelaySocket();
+    if (!targetSocket) {
+      return {
+        dispatched: false,
+        reason: 'No connected listener browser available to relay audio',
+      };
+    }
+
+    this.activeRelayRequest = {
+      relayId,
+      relayToken,
+      videoId,
+      generation,
+      socketId: targetSocket.id,
+      triedSocketIds: new Set([targetSocket.id]),
+    };
+
+    targetSocket.emit('AUDIO_RELAY_REQUEST', {
+      relayId,
+      relayToken,
+      videoId,
+    });
+
+    return {
+      dispatched: true,
+      socketId: targetSocket.id,
+      listenerName: this.listeners.get(targetSocket.id)?.name || null,
+    };
+  }
+
+  handleClientRelayFailed(socketId, { relayId, reason } = {}) {
+    const req = this.activeRelayRequest;
+    if (!req || (relayId && req.relayId !== relayId)) return;
+
+    req.triedSocketIds.add(socketId);
+    const nextSocket = this._pickRelaySocket(req.triedSocketIds);
+    if (nextSocket) {
+      req.socketId = nextSocket.id;
+      req.triedSocketIds.add(nextSocket.id);
+      console.log(
+        `[RoomManager] Retrying browser relay ${req.relayId} on alternate listener ${nextSocket.id}`,
+      );
+      nextSocket.emit('AUDIO_RELAY_REQUEST', {
+        relayId: req.relayId,
+        relayToken: req.relayToken,
+        videoId: req.videoId,
+      });
+      return;
+    }
+
+    this.activeRelayRequest = null;
+    this.audioPipeline?.failRelaySession?.(req.relayId, reason);
+  }
+
+  cancelClientRelay() {
+    const req = this.activeRelayRequest;
+    if (!req) return;
+    this.activeRelayRequest = null;
+    this.io?.to(req.socketId)?.emit('AUDIO_RELAY_CANCEL', { relayId: req.relayId });
   }
 
   updateSyncSettings({ preset, autoAlign } = {}) {
@@ -303,6 +409,8 @@ export class RoomManager {
 
   async playNow(rawTrack, addedBy) {
     const track = this.normalizeTrack(rawTrack, addedBy);
+    this.cancelClientRelay();
+    this.audioPipeline?.abortPendingLoad?.();
     return this.enqueueExclusive(async () => {
       this.queue.unshift(track);
       await this._advanceToNextLocked();
@@ -322,6 +430,7 @@ export class RoomManager {
   }
 
   async play() {
+    if (this.status === 'loading') return;
     return this.enqueueExclusive(async () => {
       if (this.currentTrack && this.status !== 'playing') {
         console.log(`[RoomManager] PLAY -> starting/resuming "${this.currentTrack.title}"`);
@@ -338,12 +447,14 @@ export class RoomManager {
               this.currentTrack.videoId,
               this.currentTrack.durationSec || 0,
             );
+            this.activeRelayRequest = null;
             if (result?.aborted) return;
             if (result?.duration && result.duration > 0) {
               this.currentTrack.durationSec = Math.round(result.duration);
               this.playbackProgress.duration = result.duration;
             }
           } catch (err) {
+            this.activeRelayRequest = null;
             console.error(`[RoomManager] PLAY failed for ${this.currentTrack.videoId}:`, err);
             this.playbackError = err?.message || 'Unable to resolve audio stream';
             this.status = 'paused';
@@ -366,6 +477,10 @@ export class RoomManager {
   }
 
   async pause() {
+    if (this.status === 'loading') {
+      this.cancelClientRelay();
+      this.audioPipeline?.abortPendingLoad?.();
+    }
     return this.enqueueExclusive(async () => {
       if (this.currentTrack && (this.status === 'playing' || this.status === 'loading')) {
         console.log(`[RoomManager] PAUSE -> pausing "${this.currentTrack.title}"`);
@@ -408,12 +523,18 @@ export class RoomManager {
   }
 
   async skip() {
+    this.cancelClientRelay();
+    this.audioPipeline?.abortPendingLoad?.();
     return this.enqueueExclusive(async () => {
       await this._advanceToNextLocked({ pushCurrentToPrevious: true });
     });
   }
 
   async previous() {
+    if (this.previousStack.length > 0 || this.status === 'loading') {
+      this.cancelClientRelay();
+      this.audioPipeline?.abortPendingLoad?.();
+    }
     return this.enqueueExclusive(async () => {
       const prevTrack = this.previousStack.pop() || null;
       if (!prevTrack) {
@@ -473,6 +594,7 @@ export class RoomManager {
         nextTrack.videoId,
         nextTrack.durationSec || 0,
       );
+      this.activeRelayRequest = null;
       if (!result?.aborted && this.currentTrack?.queueItemId === nextTrack.queueItemId) {
         this.status = 'playing';
         this.playbackError = null;
@@ -484,6 +606,7 @@ export class RoomManager {
         this.broadcastState();
       }
     } catch (err) {
+      this.activeRelayRequest = null;
       console.error(`[RoomManager] Failed to load track ${nextTrack.videoId}:`, err);
       if (this.currentTrack?.queueItemId === nextTrack.queueItemId) {
         this.playbackError = err?.message || 'Unable to resolve audio stream';

@@ -10,6 +10,7 @@ import {
 } from 'livekit-client';
 import { io, type Socket } from 'socket.io-client';
 import { getServerUrl, joinRoom, resolveLivekitUrl } from '@/lib/api';
+import { relayTrackAudioInBrowser } from '@/lib/audioRelay';
 import {
   applyAudioOutputSettings,
   applyLowLatencyReceiver,
@@ -38,6 +39,7 @@ export default function HomePage() {
   const remotePublicationRef = useRef<unknown>(null);
   const attachedTrackIdRef = useRef<string | null>(null);
   const socketRef = useRef<Socket | null>(null);
+  const relayAbortRef = useRef<{ relayId: string; controller: AbortController } | null>(null);
   const targetDelaySecRef = useRef<number>(SYNC_PRESET_DELAY_SEC.balanced);
   const joinedRef = useRef(false);
 
@@ -169,6 +171,10 @@ export default function HomePage() {
   );
 
   const cleanupSession = useCallback(async () => {
+    if (relayAbortRef.current) {
+      relayAbortRef.current.controller.abort();
+      relayAbortRef.current = null;
+    }
     socketRef.current?.disconnect();
     socketRef.current = null;
     remoteTrackRef.current = null;
@@ -353,6 +359,50 @@ export default function HomePage() {
             currentTime: progress.currentTime || 0,
             duration: progress.duration || 0,
           });
+        });
+
+        socket.on(
+          'AUDIO_RELAY_REQUEST',
+          (payload: { relayId?: string; relayToken?: string; videoId?: string }) => {
+            const relayId = String(payload?.relayId || '').trim();
+            const relayToken = String(payload?.relayToken || '').trim();
+            const videoId = String(payload?.videoId || '').trim();
+            if (!relayId || !relayToken || !videoId) return;
+
+            if (relayAbortRef.current) {
+              relayAbortRef.current.controller.abort();
+            }
+            const controller = new AbortController();
+            relayAbortRef.current = { relayId, controller };
+
+            relayTrackAudioInBrowser({
+              relayId,
+              relayToken,
+              videoId,
+              signal: controller.signal,
+            })
+              .catch((err) => {
+                if (controller.signal.aborted) return;
+                const reason = err instanceof Error ? err.message : String(err);
+                socket.emit('AUDIO_RELAY_FAILED', { relayId, reason });
+              })
+              .finally(() => {
+                if (relayAbortRef.current?.relayId === relayId) {
+                  relayAbortRef.current = null;
+                }
+              });
+          },
+        );
+
+        socket.on('AUDIO_RELAY_CANCEL', (payload: { relayId?: string }) => {
+          const relayId = String(payload?.relayId || '').trim();
+          if (
+            relayAbortRef.current &&
+            (!relayId || relayAbortRef.current.relayId === relayId)
+          ) {
+            relayAbortRef.current.controller.abort();
+            relayAbortRef.current = null;
+          }
         });
 
         socket.on('connect_error', (err) => {

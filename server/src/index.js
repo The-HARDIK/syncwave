@@ -74,6 +74,7 @@ let roomManager = null;
 const audioPipeline = new AudioPipeline({
   onTrackEnded: (videoId) => roomManager?.handleTrackEnded(videoId),
   onPlaybackProgress: (progress) => roomManager?.handlePlaybackProgress(progress),
+  onRelayNeeded: (payload) => roomManager?.requestClientRelay(payload),
   onError: (err) => console.error('[AudioPipeline] Error:', err),
 });
 roomManager = new RoomManager({ io, audioPipeline });
@@ -138,6 +139,42 @@ app.get('/api/search', async (req, res) => {
   }
 });
 
+// Progressive client-assisted audio relay endpoint (when server datacenter IPs are blocked)
+app.post(
+  '/api/audio-relay/:relayId/chunk',
+  express.raw({ type: 'application/octet-stream', limit: '2mb' }),
+  async (req, res) => {
+    try {
+      const relayId = String(req.params.relayId || '').trim();
+      const token = String(req.query.token || req.get('x-relay-token') || '').trim();
+      const seq = Number(req.query.seq);
+      const done = req.query.done === '1' || req.query.done === 'true';
+      const durationSec = Number(req.query.duration || 0);
+      const instance = String(req.query.instance || '').trim();
+
+      if (!relayId || !Number.isInteger(seq) || seq < 0) {
+        return res.status(400).json({ ok: false, error: 'Invalid relay chunk parameters' });
+      }
+
+      const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const result = await audioPipeline.handleRelayChunk({
+        relayId,
+        token,
+        seq,
+        done,
+        buffer,
+        durationSec,
+        instance,
+      });
+
+      return res.status(result.status || (result.ok ? 200 : 400)).json(result);
+    } catch (err) {
+      console.error('[POST /api/audio-relay/chunk]', err);
+      return res.status(500).json({ ok: false, error: err?.message || 'Relay chunk upload error' });
+    }
+  },
+);
+
 // Socket.io Real-Time Control Plane
 io.use((socket, next) => {
   const pin = socket.handshake.auth?.pin;
@@ -156,6 +193,7 @@ io.on('connection', (socket) => {
 
   socket.on('QUEUE_ADD', async (payload, ack) => {
     try {
+      roomManager.setPreferredRelaySocket(socket.id);
       const track = payload?.track || payload;
       const added = await roomManager.addToQueue(track, clientName);
       if (typeof ack === 'function') ack({ ok: true, track: added });
@@ -166,6 +204,7 @@ io.on('connection', (socket) => {
 
   socket.on('PLAY_NOW', async (payload, ack) => {
     try {
+      roomManager.setPreferredRelaySocket(socket.id);
       const track = payload?.track || payload;
       const played = await roomManager.playNow(track, clientName);
       if (typeof ack === 'function') ack({ ok: true, track: played });
@@ -185,6 +224,7 @@ io.on('connection', (socket) => {
 
   socket.on('PLAY', async (_payload, ack) => {
     try {
+      roomManager.setPreferredRelaySocket(socket.id);
       await roomManager.play();
       if (typeof ack === 'function') ack({ ok: true });
     } catch (err) {
@@ -203,6 +243,7 @@ io.on('connection', (socket) => {
 
   socket.on('SKIP', async (_payload, ack) => {
     try {
+      roomManager.setPreferredRelaySocket(socket.id);
       await roomManager.skip();
       if (typeof ack === 'function') ack({ ok: true });
     } catch (err) {
@@ -212,10 +253,19 @@ io.on('connection', (socket) => {
 
   socket.on('PREVIOUS', async (_payload, ack) => {
     try {
+      roomManager.setPreferredRelaySocket(socket.id);
       await roomManager.previous();
       if (typeof ack === 'function') ack({ ok: true });
     } catch (err) {
       if (typeof ack === 'function') ack({ ok: false, error: err.message });
+    }
+  });
+
+  socket.on('AUDIO_RELAY_FAILED', (payload) => {
+    try {
+      roomManager.handleClientRelayFailed(socket.id, payload || {});
+    } catch {
+      // Ignore malformed relay reports
     }
   });
 

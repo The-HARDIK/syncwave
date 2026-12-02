@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { AccessToken } from 'livekit-server-sdk';
@@ -22,14 +24,28 @@ const AUDIO_SOURCE_QUEUE_MS = 100; // 100ms native LiveKit jitter/ring buffer
 const HIGH_WATER_PCM_FRAMES = 30; // Pause FFmpeg stdout at 300ms (~57KB) to keep RAM minimal
 const LOW_WATER_PCM_FRAMES = 12; // Resume FFmpeg stdout once queue drains below 120ms
 const OPUS_TARGET_BITRATE_BPS = 96000n; // 96 kbps stereo Opus
+const MAX_RELAY_BYTES = 64 * 1024 * 1024; // 64MB disk safety cap for a single relayed track
+const RELAY_WAIT_TIMEOUT_MS = 30000;
 
 export const PIPED_INSTANCES = [
   'https://pipedapi.kavin.rocks',
+  'https://pipedapi.leptons.xyz',
+  'https://pipedapi.nosebs.ru',
+  'https://pipedapi-libre.kavin.rocks',
+  'https://piped-api.privacy.com.de',
+  'https://pipedapi.adminforge.de',
+  'https://api.piped.yt',
+  'https://pipedapi.drgns.space',
+  'https://pipedapi.owo.si',
+  'https://pipedapi.ducks.party',
+  'https://pipedapi.codespace.cz',
+  'https://pipedapi.reallyaweso.me',
+  'https://api.piped.private.coffee',
+  'https://pipedapi.darkness.services',
+  'https://pipedapi.orangenet.cc',
   'https://pipedapi.tokhmi.xyz',
   'https://pipedapi.syncpundit.io',
-  'https://pipedapi-libre.kavin.rocks',
-  'https://api.piped.private.coffee',
-  'https://pipedapi.leptons.xyz',
+  'https://watchapi.whatever.social',
 ];
 
 export const INVIDIOUS_INSTANCES = [
@@ -37,6 +53,8 @@ export const INVIDIOUS_INSTANCES = [
   'https://inv.nadeko.net',
   'https://invidious.nerdvpn.de',
   'https://invidious.tiekoetter.com',
+  'https://yewtu.be',
+  'https://invidious.perennialte.ch',
 ];
 
 const BROWSER_USER_AGENT =
@@ -46,6 +64,7 @@ let dynamicInvidiousCache = {
   urls: [],
   expiresAt: 0,
 };
+let lastWorkingProvider = null;
 
 async function getDynamicInvidiousInstances() {
   const now = Date.now();
@@ -55,12 +74,14 @@ async function getDynamicInvidiousInstances() {
   try {
     const r = await fetch('https://api.invidious.io/instances.json?sort_by=health', {
       headers: { Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT },
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(3500),
     });
     if (!r.ok) return [];
     const list = await r.json();
-    const urls = (Array.isArray(list) ? list : [])
+    const valid = (Array.isArray(list) ? list : [])
       .filter((entry) => entry?.[1]?.type === 'https' && typeof entry?.[1]?.uri === 'string')
+      .sort((a, b) => Number(Boolean(b?.[1]?.api)) - Number(Boolean(a?.[1]?.api)));
+    const urls = valid
       .map((entry) => entry[1].uri.trim().replace(/\/$/, ''))
       .filter(Boolean);
     dynamicInvidiousCache = {
@@ -85,11 +106,24 @@ function getCandidatePipedInstances() {
 }
 
 function getCandidateProviders(extraInvidious = []) {
-  const piped = getCandidatePipedInstances().map((url) => ({ kind: 'piped', url }));
-  const invidiousUrls = Array.from(new Set([...INVIDIOUS_INSTANCES, ...extraInvidious]));
-  const invidious = invidiousUrls.map((url) => ({ kind: 'invidious', url }));
-  // Try configured custom Piped instances first; if none configured or public Piped fails, seamlessly try Invidious
-  return [...piped, ...invidious];
+  const seen = new Set();
+  const list = [];
+  const pushUnique = (kind, rawUrl) => {
+    const url = String(rawUrl || '').trim().replace(/\/$/, '');
+    if (!url || seen.has(url)) return;
+    seen.add(url);
+    list.push({ kind, url });
+  };
+
+  if (lastWorkingProvider?.url && lastWorkingProvider?.kind) {
+    pushUnique(lastWorkingProvider.kind, lastWorkingProvider.url);
+  }
+  const configuredPiped = Array.isArray(config.pipedInstances) ? config.pipedInstances : [];
+  for (const url of configuredPiped) pushUnique('piped', url);
+  for (const url of INVIDIOUS_INSTANCES) pushUnique('invidious', url);
+  for (const url of extraInvidious) pushUnique('invidious', url);
+  for (const url of getCandidatePipedInstances()) pushUnique('piped', url);
+  return list;
 }
 
 function pickBestAudioFormat(items, typeField) {
@@ -112,9 +146,72 @@ function pickBestAudioFormat(items, typeField) {
   );
 }
 
+async function querySingleProvider(provider, cleanId) {
+  const { kind, url: instance } = provider;
+  if (kind === 'piped') {
+    const response = await fetch(`${instance}/streams/${encodeURIComponent(cleanId)}`, {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': BROWSER_USER_AGENT,
+      },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const data = await response.json();
+    const bestAudio = pickBestAudioFormat(
+      Array.isArray(data?.audioStreams) ? data.audioStreams : [],
+      'mimeType',
+    );
+    if (!bestAudio?.url) {
+      throw new Error('no playable audioStreams');
+    }
+    return {
+      url: bestAudio.url,
+      mimeType: bestAudio.mimeType || 'audio/*',
+      bitrate: Number(bestAudio.bitrate || 0),
+      duration: Number(data?.duration || 0),
+      instance,
+      provider: 'piped',
+    };
+  }
+
+  const response = await fetch(
+    `${instance}/api/v1/videos/${encodeURIComponent(cleanId)}?local=true`,
+    {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': BROWSER_USER_AGENT,
+      },
+      signal: AbortSignal.timeout(4500),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  const data = await response.json();
+  const bestAudio = pickBestAudioFormat(
+    Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [],
+    'type',
+  );
+  if (!bestAudio?.url) {
+    throw new Error('no adaptive audio formats');
+  }
+  const resolvedUrl = bestAudio.url.startsWith('/') ? `${instance}${bestAudio.url}` : bestAudio.url;
+  return {
+    url: resolvedUrl,
+    mimeType: bestAudio.type || 'audio/mp4',
+    bitrate: Number(bestAudio.bitrate || 0),
+    duration: Number(data?.lengthSeconds || 0),
+    instance,
+    provider: 'invidious',
+  };
+}
+
 /**
- * Resolves the best direct audio-only stream URL for a YouTube videoId via Piped API first,
- * automatically falling back across public Piped instances and Invidious proxy nodes if rate-limited or down.
+ * Resolves the best direct audio-only stream URL for a YouTube videoId via Piped/Invidious,
+ * probing candidate instances in fast concurrent batches and tracking failure diagnostics.
  */
 export async function getAudioStream(videoId, { skipInstances = new Set() } = {}) {
   const cleanId = String(videoId || '').trim();
@@ -122,100 +219,37 @@ export async function getAudioStream(videoId, { skipInstances = new Set() } = {}
     throw new Error('videoId is required to resolve audio stream');
   }
 
-  let providers = getCandidateProviders().filter((p) => !skipInstances.has(p.url));
-  let triedDynamicRefresh = false;
-  let lastReason = 'No instances available';
+  const extra = await getDynamicInvidiousInstances().catch(() => []);
+  const providers = getCandidateProviders(extra).filter((p) => !skipInstances.has(p.url));
+  const failureNotes = [];
+  const BATCH_SIZE = 6;
 
-  for (let idx = 0; idx < providers.length; idx++) {
-    const { kind, url: instance } = providers[idx];
+  for (let start = 0; start < providers.length; start += BATCH_SIZE) {
+    const batch = providers.slice(start, start + BATCH_SIZE);
     try {
-      if (kind === 'piped') {
-        const response = await fetch(`${instance}/streams/${encodeURIComponent(cleanId)}`, {
-          headers: {
-            Accept: 'application/json',
-            'User-Agent': BROWSER_USER_AGENT,
-          },
-          signal: AbortSignal.timeout(6000),
-        });
-        if (!response.ok) {
-          lastReason = `${instance} returned HTTP ${response.status}`;
-          console.warn(`[Piped] ${lastReason}, trying next instance...`);
-        } else {
-          const data = await response.json();
-          const bestAudio = pickBestAudioFormat(
-            Array.isArray(data?.audioStreams) ? data.audioStreams : [],
-            'mimeType',
-          );
-          if (bestAudio?.url) {
-            return {
-              url: bestAudio.url,
-              mimeType: bestAudio.mimeType || 'audio/*',
-              bitrate: Number(bestAudio.bitrate || 0),
-              duration: Number(data?.duration || 0),
-              instance,
-              provider: 'piped',
-            };
+      const winner = await Promise.any(
+        batch.map(async (provider) => {
+          try {
+            return await querySingleProvider(provider, cleanId);
+          } catch (err) {
+            const msg = err?.message || String(err);
+            failureNotes.push(`${provider.url.replace(/^https?:\/\//, '')} (${msg})`);
+            throw err;
           }
-          lastReason = `${instance} returned no playable audioStreams`;
-          console.warn(`[Piped] ${lastReason}, trying next instance...`);
-        }
-      } else {
-        const response = await fetch(
-          `${instance}/api/v1/videos/${encodeURIComponent(cleanId)}?local=true`,
-          {
-            headers: {
-              Accept: 'application/json',
-              'User-Agent': BROWSER_USER_AGENT,
-            },
-            signal: AbortSignal.timeout(6000),
-          },
-        );
-        if (!response.ok) {
-          lastReason = `${instance} returned HTTP ${response.status}`;
-          console.warn(`[Invidious] ${lastReason}, trying next instance...`);
-        } else {
-          const data = await response.json();
-          const bestAudio = pickBestAudioFormat(
-            Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [],
-            'type',
-          );
-          if (bestAudio?.url) {
-            const resolvedUrl = bestAudio.url.startsWith('/')
-              ? `${instance}${bestAudio.url}`
-              : bestAudio.url;
-            return {
-              url: resolvedUrl,
-              mimeType: bestAudio.type || 'audio/mp4',
-              bitrate: Number(bestAudio.bitrate || 0),
-              duration: Number(data?.lengthSeconds || 0),
-              instance,
-              provider: 'invidious',
-            };
-          }
-          lastReason = `${instance} returned no adaptive audio formats`;
-          console.warn(`[Invidious] ${lastReason}, trying next instance...`);
-        }
-      }
-    } catch (err) {
-      lastReason = `${instance} failed (${err?.message || err})`;
-      console.warn(`[StreamResolver] ${lastReason}, trying next...`);
-    }
-
-    // If static providers all failed, refresh dynamic Invidious registry once
-    if (idx === providers.length - 1 && !triedDynamicRefresh) {
-      triedDynamicRefresh = true;
-      const extra = await getDynamicInvidiousInstances();
-      const existing = new Set(providers.map((p) => p.url));
-      const newOnes = extra
-        .filter((u) => !existing.has(u) && !skipInstances.has(u))
-        .map((url) => ({ kind: 'invidious', url }));
-      if (newOnes.length > 0) {
-        providers = providers.concat(newOnes);
-      }
+        }),
+      );
+      lastWorkingProvider = { kind: winner.provider, url: winner.instance };
+      return winner;
+    } catch {
+      // Whole batch failed; continue to next batch
     }
   }
 
-  throw new Error(`All Piped/Invidious instances failed (${lastReason}).`);
+  const sampleNotes = failureNotes.slice(0, 4).join(', ');
+  console.warn(`[StreamResolver] All ${providers.length} server providers failed: ${failureNotes.join(' | ')}`);
+  throw new Error(
+    `Server stream resolvers blocked or unavailable (${sampleNotes || 'no instances available'})`,
+  );
 }
 
 function resolveFfmpegBinary() {
@@ -243,10 +277,11 @@ function resolveFfmpegBinary() {
 }
 
 export class AudioPipeline {
-  constructor({ onTrackEnded, onPlaybackProgress, onError } = {}) {
+  constructor({ onTrackEnded, onPlaybackProgress, onError, onRelayNeeded } = {}) {
     this.onTrackEnded = onTrackEnded || (() => {});
     this.onPlaybackProgress = onPlaybackProgress || (() => {});
     this.onError = onError || ((err) => console.error('[AudioPipeline]', err));
+    this.onRelayNeeded = onRelayNeeded || null;
 
     this.room = null;
     this.audioSource = null;
@@ -276,6 +311,7 @@ export class AudioPipeline {
     this.currentVideoId = null;
     this.currentStreamUrl = null;
     this.currentInstance = null;
+    this.activeRelay = null;
     this.trackPlaying = false;
     this.streamEof = false;
     this.endedReportedForGeneration = -1;
@@ -289,6 +325,45 @@ export class AudioPipeline {
     this.pacedFrames = 0;
     this.nonZeroAudioDetected = false;
     this.maxPeakSample = 0;
+  }
+
+  getRelayStatus() {
+    if (!this.activeRelay || this.activeRelay.aborted) return null;
+    return {
+      relayId: this.activeRelay.relayId,
+      videoId: this.activeRelay.videoId,
+      started: this.activeRelay.started,
+      uploadComplete: this.activeRelay.uploadComplete,
+      writtenBytes: this.activeRelay.writtenBytes,
+    };
+  }
+
+  abortPendingLoad() {
+    this.loadGeneration++;
+    this.killFfmpegProcess();
+    if (this.activeRelay && !this.activeRelay.started) {
+      this.cleanupActiveRelay();
+    }
+  }
+
+  cleanupActiveRelay() {
+    const relay = this.activeRelay;
+    if (!relay) return;
+    this.activeRelay = null;
+    relay.aborted = true;
+    relay.notify();
+    if (!relay.started && relay.firstChunkReject) {
+      const reject = relay.firstChunkReject;
+      relay.firstChunkReject = null;
+      relay.firstChunkResolve = null;
+      reject(new Error('Track load superseded'));
+    }
+    const tmpPath = relay.tmpPath;
+    if (tmpPath) {
+      setTimeout(() => {
+        fs.promises.unlink(tmpPath).catch(() => {});
+      }, 200);
+    }
   }
 
   getStatus() {
@@ -490,6 +565,7 @@ export class AudioPipeline {
   async loadAndPlay(videoId, expectedDurationSec = 0) {
     const generation = ++this.loadGeneration;
     this.killFfmpegProcess();
+    this.cleanupActiveRelay();
     this.pcmRemainder = Buffer.alloc(0);
     this.pcmFrameQueue = [];
     this.audioSource?.clearQueue();
@@ -517,8 +593,15 @@ export class AudioPipeline {
     const triedInstances = new Set();
     let lastErr = null;
 
-    while (generation === this.loadGeneration) {
-      const resolved = await getAudioStream(videoId, { skipInstances: triedInstances });
+    while (generation === this.loadGeneration && triedInstances.size < 4) {
+      let resolved;
+      try {
+        resolved = await getAudioStream(videoId, { skipInstances: triedInstances });
+      } catch (err) {
+        lastErr = err;
+        break;
+      }
+
       if (generation !== this.loadGeneration) {
         return { aborted: true };
       }
@@ -556,10 +639,24 @@ export class AudioPipeline {
         console.warn(
           `[AudioPipeline] FFmpeg failed opening stream from ${resolved.instance} (${err.message}); trying next instance...`,
         );
-        if (triedInstances.size >= getCandidateProviders().length + 4) {
-          break;
-        }
       }
+    }
+
+    if (generation !== this.loadGeneration) {
+      return { aborted: true };
+    }
+
+    // Fallback: ask an authenticated listener browser (residential IP) to fetch & stream chunks
+    if (typeof this.onRelayNeeded === 'function') {
+      try {
+        return await this.loadViaClientRelay(videoId, generation, lastErr);
+      } catch (relayErr) {
+        lastErr = relayErr;
+      }
+    }
+
+    if (generation !== this.loadGeneration) {
+      return { aborted: true };
     }
 
     this.trackPlaying = false;
@@ -568,7 +665,282 @@ export class AudioPipeline {
     throw lastErr || new Error(`Unable to stream ${videoId}`);
   }
 
-  async spawnStreamFfmpeg(streamUrl, seekSec, generation, { waitForFirstFrame = true } = {}) {
+  async loadViaClientRelay(videoId, generation, serverErr) {
+    if (generation !== this.loadGeneration) {
+      return { aborted: true };
+    }
+
+    this.currentVideoId = videoId;
+    this.cleanupActiveRelay();
+    const relayId = crypto.randomUUID();
+    const token = crypto.randomBytes(24).toString('hex');
+    const tmpPath = path.join(os.tmpdir(), `syncwave-relay-${relayId}.audio`);
+
+    const session = {
+      relayId,
+      token,
+      videoId,
+      generation,
+      tmpPath,
+      writtenBytes: 0,
+      expectedSeq: 0,
+      uploadComplete: false,
+      aborted: false,
+      started: false,
+      durationSec: 0,
+      sourceLabel: 'browser-relay',
+      writeQueue: Promise.resolve(),
+      waiters: new Set(),
+      firstChunkResolve: null,
+      firstChunkReject: null,
+      notify() {
+        for (const w of this.waiters) w();
+        this.waiters.clear();
+      },
+    };
+    this.activeRelay = session;
+
+    let relayTimer = null;
+    const firstChunkPromise = new Promise((resolve, reject) => {
+      session.firstChunkResolve = resolve;
+      session.firstChunkReject = reject;
+      relayTimer = setTimeout(() => {
+        if (!session.started && !session.aborted) {
+          reject(
+            new Error(
+              serverErr?.message
+                ? `${serverErr.message}; browser audio relay timed out`
+                : 'Browser audio relay timed out',
+            ),
+          );
+        }
+      }, RELAY_WAIT_TIMEOUT_MS);
+    });
+
+    try {
+      const dispatch = await this.onRelayNeeded({
+        relayId,
+        relayToken: token,
+        videoId,
+        generation,
+      });
+
+      if (!dispatch?.dispatched) {
+        throw new Error(
+          dispatch?.reason ||
+            serverErr?.message ||
+            'No active browser session available to relay audio',
+        );
+      }
+
+      console.log(
+        `[AudioPipeline] Waiting for browser audio relay ${relayId} (${videoId}) via listener ${dispatch.listenerName || dispatch.socketId}`,
+      );
+      await firstChunkPromise;
+    } catch (err) {
+      if (relayTimer) clearTimeout(relayTimer);
+      if (this.activeRelay === session) {
+        this.cleanupActiveRelay();
+      }
+      if (generation !== this.loadGeneration) {
+        return { aborted: true };
+      }
+      throw err;
+    }
+
+    if (relayTimer) clearTimeout(relayTimer);
+    if (generation !== this.loadGeneration || session.aborted) {
+      return { aborted: true };
+    }
+
+    if (session.durationSec > 0) {
+      this.trackDurationSec = session.durationSec;
+    }
+    this.currentStreamUrl = session.tmpPath;
+    this.currentInstance = session.sourceLabel;
+    this.captureBackend = session.sourceLabel;
+
+    console.log(
+      `[AudioPipeline] Streaming relayed audio ${videoId} via ${session.sourceLabel} (dur=${this.trackDurationSec || '?'}s)`,
+    );
+
+    await this.spawnStreamFfmpeg('pipe:0', 0, generation, {
+      waitForFirstFrame: true,
+      relaySession: session,
+    });
+    if (generation !== this.loadGeneration) {
+      return { aborted: true };
+    }
+    this.trackPlaying = true;
+    this.maybeResumeStdout();
+    this.startTrackWatcher(generation);
+    return {
+      aborted: false,
+      videoId,
+      duration: this.trackDurationSec,
+    };
+  }
+
+  async handleRelayChunk({ relayId, token, seq, done, buffer, durationSec, instance } = {}) {
+    const session = this.activeRelay;
+    if (!session || session.relayId !== relayId || session.aborted || session.generation !== this.loadGeneration) {
+      return { ok: false, aborted: true, status: 410, error: 'Relay session is no longer active' };
+    }
+
+    const providedBuf = Buffer.from(String(token || ''));
+    const expectedBuf = Buffer.from(session.token);
+    if (
+      providedBuf.length !== expectedBuf.length ||
+      !crypto.timingSafeEqual(providedBuf, expectedBuf)
+    ) {
+      return { ok: false, status: 403, error: 'Invalid relay token' };
+    }
+
+    const writeOp = session.writeQueue.then(async () => {
+      if (session.aborted || session.generation !== this.loadGeneration) {
+        return { ok: false, aborted: true, status: 410, error: 'Relay session cancelled' };
+      }
+      if (seq !== session.expectedSeq) {
+        return {
+          ok: false,
+          status: 409,
+          error: `Unexpected chunk sequence (expected ${session.expectedSeq}, got ${seq})`,
+        };
+      }
+      const chunkBuf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
+      if (session.writtenBytes + chunkBuf.length > MAX_RELAY_BYTES) {
+        return { ok: false, status: 413, error: 'Relayed audio exceeds 64MB track limit' };
+      }
+      if (seq === 0 && chunkBuf.length === 0) {
+        return { ok: false, status: 400, error: 'Initial relay chunk cannot be empty' };
+      }
+
+      if (chunkBuf.length > 0) {
+        await fs.promises.appendFile(session.tmpPath, chunkBuf);
+        session.writtenBytes += chunkBuf.length;
+      }
+      session.expectedSeq++;
+      if (Number(durationSec) > 0 && !session.durationSec) {
+        session.durationSec = Number(durationSec);
+      }
+      if (instance && typeof instance === 'string') {
+        session.sourceLabel = `relay:${instance}`;
+      }
+      if (done) {
+        session.uploadComplete = true;
+      }
+      session.notify();
+
+      if (!session.started && (session.writtenBytes > 0 || session.uploadComplete)) {
+        session.started = true;
+        const resolve = session.firstChunkResolve;
+        session.firstChunkResolve = null;
+        session.firstChunkReject = null;
+        resolve?.();
+      }
+      return {
+        ok: true,
+        aborted: false,
+        writtenBytes: session.writtenBytes,
+        complete: session.uploadComplete,
+      };
+    });
+
+    session.writeQueue = writeOp.catch(() => ({ ok: false }));
+    return writeOp;
+  }
+
+  failRelaySession(relayId, reason) {
+    const session = this.activeRelay;
+    if (!session || session.relayId !== relayId || session.aborted) return false;
+    session.aborted = true;
+    session.notify();
+    if (!session.started && session.firstChunkReject) {
+      const reject = session.firstChunkReject;
+      session.firstChunkReject = null;
+      session.firstChunkResolve = null;
+      reject(new Error(reason || 'Browser audio relay failed'));
+    }
+    return true;
+  }
+
+  startRelayPump(session, proc) {
+    let pumpClosed = false;
+    const stopPump = () => {
+      pumpClosed = true;
+      session.notify();
+    };
+    proc.once('exit', stopPump);
+    proc.stdin?.once('close', stopPump);
+
+    (async () => {
+      let fh = null;
+      let offset = 0;
+      const buf = Buffer.allocUnsafe(65536);
+      try {
+        fh = await fs.promises.open(session.tmpPath, 'r');
+        while (!pumpClosed && !session.aborted && proc === this.ffmpegProc) {
+          if (offset < session.writtenBytes) {
+            const { bytesRead } = await fh.read(buf, 0, buf.length, offset);
+            if (bytesRead > 0) {
+              offset += bytesRead;
+              const slice = Buffer.from(buf.subarray(0, bytesRead));
+              const ok = proc.stdin?.write(slice);
+              if (ok === false && !pumpClosed && proc === this.ffmpegProc) {
+                await new Promise((res) => {
+                  const doneWait = () => {
+                    proc.stdin?.off('drain', doneWait);
+                    proc.stdin?.off('close', doneWait);
+                    proc.off('exit', doneWait);
+                    res();
+                  };
+                  proc.stdin?.once('drain', doneWait);
+                  proc.stdin?.once('close', doneWait);
+                  proc.once('exit', doneWait);
+                });
+              }
+              continue;
+            }
+          }
+
+          if (session.aborted) {
+            proc.stdin?.destroy();
+            break;
+          }
+          if (session.uploadComplete && offset >= session.writtenBytes) {
+            proc.stdin?.end();
+            break;
+          }
+
+          await new Promise((res) => {
+            const timer = setTimeout(() => {
+              session.waiters.delete(wake);
+              res();
+            }, 200);
+            const wake = () => {
+              clearTimeout(timer);
+              session.waiters.delete(wake);
+              res();
+            };
+            session.waiters.add(wake);
+          });
+        }
+      } catch (err) {
+        if (!pumpClosed && !session.aborted) {
+          console.warn('[AudioPipeline] Relay pump error:', err?.message || err);
+        }
+      } finally {
+        await fh?.close().catch(() => {});
+      }
+    })();
+  }
+
+  async spawnStreamFfmpeg(
+    streamUrl,
+    seekSec,
+    generation,
+    { waitForFirstFrame = true, relaySession = null } = {},
+  ) {
     this.killFfmpegProcess();
     this.pcmRemainder = Buffer.alloc(0);
     this.pcmFrameQueue = [];
@@ -579,21 +951,28 @@ export class AudioPipeline {
     this.nonZeroAudioDetected = false;
     this.maxPeakSample = 0;
 
+    const isPipe = Boolean(relaySession) || streamUrl === 'pipe:0';
+    const isHttp = !isPipe && /^https?:\/\//i.test(streamUrl);
     const args = [
       '-hide_banner',
       '-loglevel',
       'warning',
-      '-user_agent',
-      BROWSER_USER_AGENT,
-      '-reconnect',
-      '1',
-      '-reconnect_streamed',
-      '1',
-      '-reconnect_delay_max',
-      '2',
-      ...(seekSec > 0 ? ['-ss', Number(seekSec).toFixed(2)] : []),
+      ...(isHttp
+        ? [
+            '-user_agent',
+            BROWSER_USER_AGENT,
+            '-reconnect',
+            '1',
+            '-reconnect_streamed',
+            '1',
+            '-reconnect_delay_max',
+            '2',
+          ]
+        : []),
+      ...(!isPipe && seekSec > 0 ? ['-ss', Number(seekSec).toFixed(2)] : []),
       '-i',
-      streamUrl,
+      isPipe ? 'pipe:0' : streamUrl,
+      ...(isPipe && seekSec > 0 ? ['-ss', Number(seekSec).toFixed(2)] : []),
       '-vn',
       '-ac',
       String(CHANNELS),
@@ -607,14 +986,20 @@ export class AudioPipeline {
     ];
 
     console.log(
-      `[AudioPipeline] Spawning FFmpeg for ${this.currentVideoId} (seek=${seekSec.toFixed(1)}s, instance=${this.currentInstance || 'direct'})`,
+      `[AudioPipeline] Spawning FFmpeg for ${this.currentVideoId} (seek=${seekSec.toFixed(1)}s, instance=${this.currentInstance || 'direct'}, input=${isPipe ? 'pipe' : isHttp ? 'http' : 'file'})`,
     );
 
     const proc = spawn(this.ffmpegBin, args, {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [isPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
     this.ffmpegProc = proc;
+    if (isPipe && proc.stdin) {
+      proc.stdin.on('error', () => {});
+      if (relaySession) {
+        this.startRelayPump(relaySession, proc);
+      }
+    }
 
     let firstFrameResolved = !waitForFirstFrame;
     let firstFrameTimer = null;
@@ -755,6 +1140,16 @@ export class AudioPipeline {
 
   async recoverStreamAt(positionSec, generation) {
     if (generation !== this.loadGeneration || !this.currentVideoId) return;
+    if (this.activeRelay && !this.activeRelay.aborted) {
+      this.baseOffsetSec = positionSec;
+      this.framesConsumed = 0;
+      const relayOpts = this.activeRelay.uploadComplete
+        ? { waitForFirstFrame: false }
+        : { waitForFirstFrame: false, relaySession: this.activeRelay };
+      const input = this.activeRelay.uploadComplete ? this.activeRelay.tmpPath : 'pipe:0';
+      await this.spawnStreamFfmpeg(input, positionSec, generation, relayOpts);
+      return;
+    }
     const resolved = await getAudioStream(this.currentVideoId);
     if (generation !== this.loadGeneration) return;
     this.currentStreamUrl = resolved.url;
@@ -853,24 +1248,32 @@ export class AudioPipeline {
     this.streamEof = false;
     this.lastProgressReportMs = 0;
 
-    let streamUrl = this.currentStreamUrl;
-    if (!streamUrl) {
-      const resolved = await getAudioStream(this.currentVideoId);
-      if (generation !== this.loadGeneration) return false;
-      streamUrl = resolved.url;
-      this.currentStreamUrl = streamUrl;
-      this.currentInstance = resolved.instance;
-    }
+    if (this.activeRelay && !this.activeRelay.aborted) {
+      const relayOpts = this.activeRelay.uploadComplete
+        ? { waitForFirstFrame: true }
+        : { waitForFirstFrame: true, relaySession: this.activeRelay };
+      const input = this.activeRelay.uploadComplete ? this.activeRelay.tmpPath : 'pipe:0';
+      await this.spawnStreamFfmpeg(input, pos, generation, relayOpts);
+    } else {
+      let streamUrl = this.currentStreamUrl;
+      if (!streamUrl) {
+        const resolved = await getAudioStream(this.currentVideoId);
+        if (generation !== this.loadGeneration) return false;
+        streamUrl = resolved.url;
+        this.currentStreamUrl = streamUrl;
+        this.currentInstance = resolved.instance;
+      }
 
-    try {
-      await this.spawnStreamFfmpeg(streamUrl, pos, generation, { waitForFirstFrame: true });
-    } catch {
-      // Cached stream URL may have expired; re-resolve from Piped and retry seek once
-      const refreshed = await getAudioStream(this.currentVideoId);
-      if (generation !== this.loadGeneration) return false;
-      this.currentStreamUrl = refreshed.url;
-      this.currentInstance = refreshed.instance;
-      await this.spawnStreamFfmpeg(refreshed.url, pos, generation, { waitForFirstFrame: true });
+      try {
+        await this.spawnStreamFfmpeg(streamUrl, pos, generation, { waitForFirstFrame: true });
+      } catch {
+        // Cached stream URL may have expired; re-resolve and retry seek once
+        const refreshed = await getAudioStream(this.currentVideoId);
+        if (generation !== this.loadGeneration) return false;
+        this.currentStreamUrl = refreshed.url;
+        this.currentInstance = refreshed.instance;
+        await this.spawnStreamFfmpeg(refreshed.url, pos, generation, { waitForFirstFrame: true });
+      }
     }
 
     if (generation !== this.loadGeneration) return false;
@@ -889,6 +1292,11 @@ export class AudioPipeline {
       const oldProc = this.ffmpegProc;
       this.ffmpegProc = null;
       this.stdoutPaused = false;
+      try {
+        oldProc.stdin?.destroy();
+      } catch {
+        // Ignore already-closed stdin errors
+      }
       try {
         oldProc.kill('SIGTERM');
       } catch {
@@ -909,6 +1317,7 @@ export class AudioPipeline {
     this.trackDurationSec = 0;
     this.stopTrackWatcher();
     this.killFfmpegProcess();
+    this.cleanupActiveRelay();
     this.pcmRemainder = Buffer.alloc(0);
     this.pcmFrameQueue = [];
     this.audioSource?.clearQueue();
